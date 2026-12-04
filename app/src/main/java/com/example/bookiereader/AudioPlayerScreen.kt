@@ -8,9 +8,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,7 +32,7 @@ import coil.request.ImageRequest
 @Composable
 fun AudioPlayerScreen(
     viewModel: BookViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -49,8 +51,8 @@ fun AudioPlayerScreen(
     val coverUrl = viewModel.baseUrl + "books/" + book.id + "/cover" +
             if (viewModel.sessionCacheBuster.isNotEmpty()) "?v=${viewModel.sessionCacheBuster}" else ""
 
-    var showChapterDialog by remember { mutableStateOf(false) }
-    var showSpeedDialog by remember { mutableStateOf(false) }
+    var showChapterDialog by rememberSaveable { mutableStateOf(value = false) }
+    var showSpeedDialog by rememberSaveable { mutableStateOf(value = false) }
 
     // Drag-to-seek support
     var sliderDraggingValue by remember { mutableStateOf<Float?>(null) }
@@ -150,7 +152,7 @@ fun AudioPlayerScreen(
                             Text(
                                 text = stringResource(
                                     R.string.book_of_series,
-                                    book.seriesOrder?.let { if (it % 1 == 0.0) it.toInt() else it } ?: "?",
+                                    book.seriesOrder?.let { if ((it % 1 == 0.0)) it.toInt() else it } ?: "?",
                                     book.series
                                 ),
                                 maxLines = 1,
@@ -179,7 +181,7 @@ fun AudioPlayerScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    Icons.Default.MenuBook, 
+                    Icons.AutoMirrored.Filled.MenuBook, 
                     contentDescription = null, 
                     modifier = Modifier.size(16.dp),
                     tint = if (viewModel.audioChapters.isNotEmpty()) colorScheme.primary else colorScheme.onSurface.copy(alpha = 0.4f)
@@ -284,10 +286,16 @@ fun AudioPlayerScreen(
                 // Play / Pause FAB
                 FloatingActionButton(
                     onClick = {
-                        if (viewModel.isAudioPlaying) {
-                            viewModel.pauseAudiobook()
-                        } else {
-                            viewModel.resumeAudiobook()
+                        if (!viewModel.isAudioLoading) {
+                            if (viewModel.isAudioPlaying) {
+                                viewModel.pauseAudiobook()
+                            } else {
+                                if (viewModel.currentPlayingAudiobook != null && !viewModel.isAudioPlaying) {
+                                    viewModel.playAudiobook(context, book)
+                                } else {
+                                    viewModel.resumeAudiobook()
+                                }
+                            }
                         }
                     },
                     containerColor = colorScheme.primary,
@@ -295,11 +303,15 @@ fun AudioPlayerScreen(
                     shape = RoundedCornerShape(50),
                     modifier = Modifier.size(64.dp)
                 ) {
-                    Icon(
-                        imageVector = if (viewModel.isAudioPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (viewModel.isAudioPlaying) stringResource(R.string.pause) else stringResource(R.string.play),
-                        modifier = Modifier.size(36.dp)
-                    )
+                    if (viewModel.isAudioLoading) {
+                        CircularProgressIndicator(color = colorScheme.onPrimary, modifier = Modifier.size(32.dp))
+                    } else {
+                        Icon(
+                            imageVector = if (viewModel.isAudioPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (viewModel.isAudioPlaying) stringResource(R.string.pause) else stringResource(R.string.play),
+                            modifier = Modifier.size(36.dp)
+                        )
+                    }
                 }
 
                 // Seek Forward

@@ -25,8 +25,11 @@ import com.example.bookiereader.data.local.LocalBookEntity
 import com.example.bookiereader.network.ApiService
 import com.example.bookiereader.network.GithubService
 import com.google.gson.GsonBuilder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import nl.siegmann.epublib.epub.EpubReader
@@ -69,7 +72,7 @@ data class TocItem(
     val href: String,
     val level: Int = 0,
     val pageIndex: Int = -1,
-    val locatorJson: String? = null
+    val locatorJson: String? = null,
 )
 
 data class AudioChapter(
@@ -88,7 +91,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     // Audiobook playback states
     var currentPlayingAudiobook by mutableStateOf<Book?>(null)
         private set
-    var isAudioPlaying by mutableStateOf(false)
+    var isAudioPlaying by mutableStateOf(value = false)
+        private set
+    var isAudioLoading by mutableStateOf(value = false)
         private set
     var audioDuration by mutableIntStateOf(0)
         private set
@@ -103,6 +108,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
 
     private var mediaPlayer: android.media.MediaPlayer? = null
     private var progressTrackerJob: Job? = null
+    private var audioDownloadJob: Job? = null
 
     fun parseChapters(jsonStr: String?): List<AudioChapter> {
         if (jsonStr.isNullOrBlank()) return emptyList()
@@ -123,49 +129,21 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playAudiobook(context: Context, book: Book) {
-        stopAudiobookPlayback()
-
-        currentPlayingAudiobook = book
-        audioChapters = parseChapters(book.chapters)
-        currentAudioChapterIndex = -1
-
-        val headers = mutableMapOf<String, String>()
-        getSavedSessionCookie()?.let { headers["Cookie"] = it }
-
-        val localEntity = downloadedBookIds.contains(book.id)
-        val localFile = if (book.id < 0) {
-            File(book.downloadUrl)
-        } else if (localEntity) {
-            val entity = localBooks.find { it.id == book.id }
-            if (entity != null) File(entity.downloadUrl) else null
-        } else null
-
+    private fun startMediaPlayerWithFile(context: Context, audioFile: File, book: Book) {
         val mp = android.media.MediaPlayer()
         mediaPlayer = mp
-
         try {
-            if (localFile != null && localFile.exists()) {
-                mp.setDataSource(context, Uri.fromFile(localFile))
-            } else {
-                if (book.id < 0) {
-                    errorMessage = app.getString(R.string.error_file_not_found)
-                    return
-                }
-                val downloadUrl = "${baseUrl}books/${book.id}/download"
-                mp.setDataSource(context, Uri.parse(downloadUrl), headers)
-            }
-            
+            mp.setDataSource(context, Uri.fromFile(audioFile))
             mp.setOnPreparedListener { preparedMp ->
+                isAudioLoading = false
                 audioDuration = preparedMp.duration
-                
                 preparedMp.playbackParams = preparedMp.playbackParams.setSpeed(audioPlaybackSpeed)
 
                 val savedProgressLoc = book.progressLocation
                 val savedPositionSeconds = parseProgressLocationToSeconds(savedProgressLoc)
                 if (savedPositionSeconds > 0) {
                     preparedMp.seekTo((savedPositionSeconds * 1000).toInt())
-                } else if (book.progress != null && book.progress > 0f) {
+                } else if ((book.progress != null) && book.progress > 0f) {
                     val seekPos = (book.progress * preparedMp.duration).toInt()
                     preparedMp.seekTo(seekPos)
                 }
@@ -185,6 +163,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e("BookViewModel", "MediaPlayer error: what=$what extra=$extra")
                 errorMessage = "Failed to play audio"
                 isAudioPlaying = false
+                isAudioLoading = false
                 stopProgressTracker()
                 false
             }
@@ -193,6 +172,103 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             Log.e("BookViewModel", "Error setting data source for media player", e)
             errorMessage = "Failed to start audiobook"
+            isAudioLoading = false
+        }
+    }
+
+    private fun cleanOldAudioCache(keepBookId: Int = -1) {
+        try {
+            app.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.endsWith(".tmp") || (file.name.startsWith("audio_cache_") && !file.name.contains("_$keepBookId."))) {
+                    file.delete()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("BookViewModel", "Error cleaning audio cache", e)
+        }
+    }
+
+    fun playAudiobook(context: Context, book: Book) {
+        stopAudiobookPlayback()
+
+        currentPlayingAudiobook = book
+        audioChapters = parseChapters(book.chapters)
+        currentAudioChapterIndex = -1
+
+        val localEntity = downloadedBookIds.contains(book.id)
+        val localFile = if (book.id < 0) {
+            File(book.downloadUrl)
+        } else if (localEntity) {
+            val entity = localBooks.find { it.id == book.id }
+            if (entity != null) File(entity.downloadUrl) else null
+        } else null
+
+        val cachedFile = File(app.cacheDir, "audio_cache_${book.id}.audio")
+
+        if (localFile != null && localFile.exists()) {
+            startMediaPlayerWithFile(context, localFile, book)
+        } else if (cachedFile.exists() && cachedFile.length() > 0) {
+            startMediaPlayerWithFile(context, cachedFile, book)
+        } else {
+            if (book.id < 0) {
+                errorMessage = app.getString(R.string.error_file_not_found)
+                return
+            }
+            val downloadUrl = "${baseUrl}books/${book.id}/download"
+            val requestBuilder = Request.Builder().url(downloadUrl)
+            getSavedSessionCookie()?.let { requestBuilder.addHeader("Cookie", it) }
+
+            isAudioLoading = true
+            audioDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    cleanOldAudioCache(book.id)
+                    val client = okHttpClient ?: OkHttpClient()
+                    val response = client.newCall(requestBuilder.build()).execute()
+                    val body = response.body
+                    if (response.isSuccessful) {
+                        val tempFile = File(app.cacheDir, "audio_cache_${book.id}.tmp")
+                        FileOutputStream(tempFile).use { output ->
+                            body.byteStream().use { input ->
+                                val buffer = ByteArray(64 * 1024)
+                                var bytesRead: Int
+                                while (input.read(buffer).also { bytesRead = it } != -1) {
+                                    output.write(buffer, 0, bytesRead)
+                                }
+                            }
+                        }
+                        if (tempFile.exists() && tempFile.length() > 0) {
+                            if (cachedFile.exists()) {
+                                cachedFile.delete()
+                            }
+                            if (!tempFile.renameTo(cachedFile)) {
+                                tempFile.copyTo(cachedFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                            withContext(Dispatchers.Main) {
+                                startMediaPlayerWithFile(context, cachedFile, book)
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                isAudioLoading = false
+                                errorMessage = "Failed to load audio"
+                            }
+                        }
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            isAudioLoading = false
+                            errorMessage = "Failed to load audio (${response.code})"
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e !is CancellationException) {
+                        Log.e("BookViewModel", "Error downloading audiobook stream", e)
+                        withContext(Dispatchers.Main) {
+                            isAudioLoading = false
+                            errorMessage = "Failed to load audio"
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -259,6 +335,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAudiobookPlayback() {
+        audioDownloadJob?.cancel()
+        audioDownloadJob = null
+        isAudioLoading = false
         stopProgressTracker()
         mediaPlayer?.let {
             try {
@@ -288,7 +367,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                         val ch = audioChapters[i]
                         val start = ch.start
                         val end = ch.end ?: Double.MAX_VALUE
-                        if (currentSec >= start && currentSec < end) {
+                        if (currentSec in start..<end) {
                             activeIndex = i
                             break
                         }
@@ -302,7 +381,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     val progress = if (totalSec > 0) currentSec / totalSec else 0f
                     saveAudiobookProgress(progress, currentSec)
                 }
-                kotlinx.coroutines.delay(1000)
+                delay(1000.milliseconds)
             }
         }
     }
@@ -552,7 +631,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addBookmark(locator: Locator) {
         if (!bookmarks.contains(locator)) {
-            bookmarks = bookmarks + locator
+            bookmarks += locator
             saveBookmarks()
         }
     }
@@ -1243,23 +1322,42 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                             Pair(mobiData, generatedPages)
                         }
                         "pdf" -> {
-                            currentPublication?.close()
+                            try {
+                                currentPublication?.close()
+                            } catch (_: Exception) {}
+                            currentPublication = null
+                            pdfNavigatorFactory = null
+
                             val assetRetriever = AssetRetriever(app.contentResolver, DefaultHttpClient())
                             val publicationOpener = PublicationOpener(
                                 publicationParser = PdfParser(app, pdfFactory = PdfiumDocumentFactory(app)),
                             )
                             val publicationResult = withContext(Dispatchers.IO) {
-                                val asset: Asset? = assetRetriever.retrieve(file).getOrNull()
-                                if (asset != null) {
-                                    publicationOpener.open(asset, allowUserInteraction = false)
-                                } else {
-                                    Try.failure(Exception("Asset could not be retrieved."))
+                                try {
+                                    val asset: Asset? = assetRetriever.retrieve(file).getOrNull()
+                                    if (asset != null) {
+                                        publicationOpener.open(asset, allowUserInteraction = false)
+                                    } else {
+                                        Try.failure(Exception("Asset could not be retrieved."))
+                                    }
+                                } catch (e: Exception) {
+                                    Try.failure(e)
                                 }
                             }
 
                             when (publicationResult) {
                                 is Success -> {
                                     val publication = publicationResult.value
+                                    val pdfPages = try {
+                                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                                        val renderer = PdfRenderer(pfd)
+                                        val count = renderer.pageCount
+                                        renderer.close()
+                                        pfd.close()
+                                        List(count) { ReaderPage("", null) }
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
                                     withContext(Dispatchers.Main) {
                                         currentPublication = publication
                                         val engineProvider = PdfiumEngineProvider()
@@ -1267,27 +1365,35 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                                         readerToc = flattenToc(publication, publication.tableOfContents)
                                         loadBookmarks(currentBook?.id ?: -1)
                                     }
-                                    Pair(publication as Any, emptyList())
+                                    Pair(pdfPages.size as Any, pdfPages)
                                 }
 
                                 is Failure -> {
                                     val error = publicationResult.value
                                     Log.e("BookViewModel", "Readium PDF opening failed: $error")
                                     withContext(Dispatchers.Main) {
-                                        readerError = error.toString()
+                                        readerError = null
                                         currentPublication = null
                                         epubNavigatorFactory = null
                                         pdfNavigatorFactory = null
                                     }
                                     // Fallback to legacy PDF handling if Readium fails
-                                    val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                                    val renderer = PdfRenderer(pfd)
-                                    val pageCount = renderer.pageCount
-                                    renderer.close()
-                                    pfd.close()
+                                    try {
+                                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                                        val renderer = PdfRenderer(pfd)
+                                        val pageCount = renderer.pageCount
+                                        renderer.close()
+                                        pfd.close()
 
-                                    val dummyPages = List(pageCount) { ReaderPage("", null) }
-                                    Pair(pageCount as Any, dummyPages)
+                                        val dummyPages = List(pageCount) { ReaderPage("", null) }
+                                        Pair(pageCount as Any, dummyPages)
+                                    } catch (e: Exception) {
+                                        Log.e("BookViewModel", "Legacy PDF fallback failed: $e")
+                                        withContext(Dispatchers.Main) {
+                                            readerError = "Failed to open PDF file"
+                                        }
+                                        Pair(0 as Any, emptyList())
+                                    }
                                 }
                             }
                         }
@@ -1316,7 +1422,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     lastPreparedParams = currentParams
                 }
             } catch (e: Exception) {
-                if (e !is kotlinx.coroutines.CancellationException) {
+                if (e !is CancellationException) {
                     readerError = "Failed to load book"
                 }
             } finally {
@@ -1555,7 +1661,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 val request = Request.Builder().url(downloadUrl).build()
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw Exception("Failed to download book: ${response.code}")
-                    val body = response.body ?: throw Exception("Empty book body")
+                    val body = response.body
                     body.byteStream().use { input ->
                         FileOutputStream(destFile).use { output -> input.copyTo(output) }
                     }
@@ -1569,13 +1675,11 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     client.newCall(coverReq).execute().use { response ->
                         if (response.isSuccessful) {
                             val body = response.body
-                            if (body != null) {
-                                val coverDest = File(coversDir, "cover_${book.id}.jpg")
-                                body.byteStream().use { input ->
-                                    FileOutputStream(coverDest).use { output -> input.copyTo(output) }
-                                }
-                                coverPath = coverDest.absolutePath
+                            val coverDest = File(coversDir, "cover_${book.id}.jpg")
+                            body.byteStream().use { input ->
+                                FileOutputStream(coverDest).use { output -> input.copyTo(output) }
                             }
+                            coverPath = coverDest.absolutePath
                         }
                     }
                 } catch (e: Exception) {

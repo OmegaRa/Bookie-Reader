@@ -2,7 +2,6 @@ package com.example.bookiereader
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -33,6 +32,7 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,25 +60,22 @@ fun BookListScreen(
     onOpenBook: () -> Unit,
     onPlayAudiobook: () -> Unit,
     onLogout: () -> Unit,
-    onSettings: () -> Unit
+    onSettings: () -> Unit,
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val accentColor = colorScheme.primary
     
-    val launcher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-        onResult = { uri ->
-            uri?.let { viewModel.importLocalBook(context, it) }
-        }
-    )
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.importLocalBook(context, it) }
+    }
 
-    var isGridView by remember { mutableStateOf(true) }
+    var isGridView by rememberSaveable { mutableStateOf(value = true) }
     
-    var showSortMenu by remember { mutableStateOf(false) }
-    var showProfileMenu by remember { mutableStateOf(false) }
+    var showSortMenu by rememberSaveable { mutableStateOf(value = false) }
+    var showProfileMenu by rememberSaveable { mutableStateOf(value = false) }
 
-    val selectedBooks = remember { mutableStateOf(setOf<Int>()) }
+    val selectedBooks = rememberSaveable { mutableStateOf(setOf<Int>()) }
     val isSelectionMode = selectedBooks.value.isNotEmpty()
 
     val onToggleSelection: (Int) -> Unit = { bookId ->
@@ -90,7 +87,7 @@ fun BookListScreen(
     }
 
     val sortedBooks = viewModel.filteredBooks
-    val allSelected = sortedBooks.isNotEmpty() && selectedBooks.value.size == sortedBooks.size
+    val allSelected = sortedBooks.isNotEmpty() && (selectedBooks.value.size == sortedBooks.size)
 
     Scaffold(
         containerColor = colorScheme.background,
@@ -425,7 +422,6 @@ fun BookListScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BookGridItem(
     book: Book,
@@ -658,7 +654,6 @@ fun BookGridItem(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BookListItem(
     book: Book,

@@ -25,11 +25,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.autofill.ContentType
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentType
@@ -47,13 +47,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.bookiereader.ui.theme.BookieReaderTheme
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        
+
         var keepSplash = true
         splashScreen.setKeepOnScreenCondition { keepSplash }
 
@@ -62,8 +63,7 @@ class MainActivity : FragmentActivity() {
                 keepSplash = false
             }
             val viewModel: BookViewModel = viewModel()
-            val themeMode = viewModel.themeMode
-            val darkTheme = when (themeMode) {
+            val darkTheme = when (viewModel.themeMode) {
                 "Dark" -> true
                 "Light" -> false
                 else -> isSystemInDarkTheme()
@@ -80,7 +80,7 @@ class MainActivity : FragmentActivity() {
                         composable("splash") {
                             LaunchedEffect(Unit) {
                                 keepSplash = false
-                                delay(1200) // Minimum splash duration
+                                delay(1200.milliseconds) // Minimum splash duration
                                 if (viewModel.baseUrl.isNotEmpty()) {
                                     navController.navigate("bookList") {
                                         popUpTo("splash") { inclusive = true }
@@ -192,15 +192,14 @@ fun CustomSplashScreen() {
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun LoginScreen(
     viewModel: BookViewModel,
     onLoginSuccess: () -> Unit
 ) {
-    var url by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
     val colorScheme = MaterialTheme.colorScheme
 
     Column(

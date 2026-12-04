@@ -46,7 +46,7 @@ object MobiExtractor {
             
             // Extra Data Flags at offset 242 in MOBI header
             raf.seek(mobiHeaderOffset + 242)
-            val extraDataFlags = if (mobiHeaderLength >= 242 + 2) raf.readUnsignedShort() else 0
+            val extraDataFlags = if ((mobiHeaderLength >= 242 + 2)) raf.readUnsignedShort() else 0
             
             // First Image Index at offset 108 in MOBI header
             raf.seek(mobiHeaderOffset + 108)
@@ -201,7 +201,7 @@ data class MobiData(
     val text: String,
     val series: String?,
     val seriesIndex: Float?,
-    val images: Map<Int, ByteArray> = emptyMap()
+    val images: Map<Int, ByteArray> = emptyMap(),
 )
 
 object PalmDocDecompressor {
@@ -255,7 +255,7 @@ object PalmDocDecompressor {
                         if (distance > 0) {
                             for (j in 0 until length) {
                                 val pos = start + j
-                                if (pos >= 0 && pos < outIdx) {
+                                if (pos in 0..<outIdx) {
                                     output[outIdx] = output[pos]
                                     outIdx++
                                 }

@@ -27,12 +27,9 @@ fun SettingsScreen(viewModel: BookViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
 
-    val launcher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-        onResult = { uri ->
-            uri?.let { viewModel.importLocalBook(context, it) }
-        }
-    )
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.importLocalBook(context, it) }
+    }
 
     Scaffold(
         topBar = {
