@@ -605,6 +605,11 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var pdfNavigatorFactory: Any? by mutableStateOf(null)
         private set
+
+    fun resetPdfNavigatorFactory() {
+        pdfNavigatorFactory = null
+    }
+
     var pdfNavigator: VisualNavigator? by mutableStateOf(null)
         private set
 

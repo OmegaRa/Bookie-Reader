@@ -80,10 +80,12 @@ private fun clearReadiumFragments(activity: FragmentActivity, containerId: Int) 
     try {
         val fm = activity.supportFragmentManager
         val fragmentsToRemove = fm.fragments.filter { frag ->
-            frag.id == containerId || 
-            frag is VisualNavigator || 
-            frag.javaClass.name.contains("readium", ignoreCase = true) ||
-            frag.javaClass.name.contains("navigator", ignoreCase = true)
+            frag != null && frag.isAdded && frag.parentFragmentManager == fm && (
+                frag.id == containerId || 
+                frag is VisualNavigator || 
+                frag.javaClass.name.contains("readium", ignoreCase = true) ||
+                frag.javaClass.name.contains("navigator", ignoreCase = true)
+            )
         }
         if (fragmentsToRemove.isNotEmpty()) {
             val tx = fm.beginTransaction()
@@ -91,7 +93,6 @@ private fun clearReadiumFragments(activity: FragmentActivity, containerId: Int) 
                 tx.remove(frag)
             }
             tx.commitNowAllowingStateLoss()
-            fm.executePendingTransactions()
         }
     } catch (e: Exception) {
         Log.e("ReaderScreen", "Error clearing Readium fragments", e)
@@ -428,8 +429,12 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                                 try {
                                                                     clearReadiumFragments(activity, containerId)
                                                                     val savedLocator = viewModel.getLastLocator(book?.id ?: -1)
-                                                                    val initialLocator = savedLocator 
-                                                                        ?: pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
+                                                                    val isValidLocator = savedLocator?.let { loc ->
+                                                                        pub.readingOrder.any { link ->
+                                                                            link.href == loc.href || link.href.toString().trimStart('/') == loc.href.toString().trimStart('/')
+                                                                        }
+                                                                    } ?: false
+                                                                    val initialLocator = if (isValidLocator) savedLocator else pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
                                                                     
                                                                     if (initialLocator != null) {
                                                                         // Ensure isRestoring is true before setting up the navigator to prevent immediate saves
@@ -464,11 +469,11 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                                         activity.supportFragmentManager.beginTransaction()
                                                                             .replace(containerId, navigator)
                                                                             .commitNowAllowingStateLoss()
-                                                                        activity.supportFragmentManager.executePendingTransactions()
                                                                         currentNavigator = navigator
                                                                     }
                                                                 } catch (e: Exception) {
-                                                                    Log.e("ReaderScreen", "Failed to setup PDF navigator fragment", e)
+                                                                    Log.e("ReaderScreen", "Failed to setup PDF navigator fragment, falling back to legacy renderer", e)
+                                                                    viewModel.resetPdfNavigatorFactory()
                                                                 }
                                                             } else if (existing is VisualNavigator) {
                                                                 currentNavigator = existing
