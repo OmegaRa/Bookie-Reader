@@ -72,7 +72,6 @@ import org.readium.r2.navigator.pdf.PdfNavigatorFragment
 import org.readium.r2.navigator.pdf.PdfNavigatorFactory
 import org.readium.r2.navigator.VisualNavigator
 import org.readium.adapter.pdfium.navigator.PdfiumPreferences
-import org.readium.adapter.pdfium.navigator.PdfiumNavigatorFragment
 import java.io.ByteArrayInputStream
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -453,7 +452,7 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                                             listener = object : PdfNavigatorFragment.Listener {}
                                                                         )
                                                                         activity.supportFragmentManager.fragmentFactory = navigatorFactory
-                                                                        val navigator = navigatorFactory.instantiate(activity.classLoader, PdfiumNavigatorFragment::class.java.name) as PdfNavigatorFragment<*, *>
+                                                                        val navigator = navigatorFactory.instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name) as PdfNavigatorFragment<*, *>
 
                                                                         navigator.addInputListener(object : InputListener {
                                                                             override fun onTap(event: TapEvent): Boolean {

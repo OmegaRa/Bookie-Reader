@@ -52,6 +52,7 @@ import kotlin.time.Duration.Companion.milliseconds
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
+        savedInstanceState?.remove("android:support:fragments")
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
