@@ -1327,9 +1327,6 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                             Pair(mobiData, generatedPages)
                         }
                         "pdf" -> {
-                            try {
-                                currentPublication?.close()
-                            } catch (_: Exception) {}
                             currentPublication = null
                             pdfNavigatorFactory = null
 

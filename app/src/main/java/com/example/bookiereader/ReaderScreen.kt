@@ -332,7 +332,8 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                     if (itemLocator != null) {
                                         currentNavigator?.go(itemLocator, animated = true)
                                     } else {
-                                        val link = viewModel.currentPublication?.linkWithHref(org.readium.r2.shared.util.Url(item.href)!!)
+                                        val url = org.readium.r2.shared.util.Url(item.href)
+                                        val link = if (url != null) viewModel.currentPublication?.linkWithHref(url) else null
                                         if (link != null) {
                                             val locator = viewModel.currentPublication?.locatorFromLink(link)
                                             if (locator != null) {
@@ -389,8 +390,8 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                         Text(error, color = Color(bookText))
                                     }
-                                } else if (viewModel.pdfNavigatorFactory != null) {
-                                    val pub = viewModel.currentPublication!!
+                                } else if (viewModel.pdfNavigatorFactory != null && viewModel.currentPublication != null) {
+                                    val pub = viewModel.currentPublication ?: return@Box
                                     val containerId = R.id.readium_fragment_container
 
                                     DisposableEffect(book?.id) {
@@ -403,7 +404,6 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                     }
 
                                     Box(modifier = Modifier.fillMaxSize()) {
-                                        var lastScrollMode by remember { mutableStateOf(viewModel.readerScrollMode) }
                                         AndroidView(
                                             factory = { ctx -> FragmentContainerView(ctx).apply { id = containerId; isSaveEnabled = false } },
                                             modifier = Modifier.fillMaxSize(),
@@ -414,25 +414,12 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                         if (!activity.isFinishing && !activity.isDestroyed) {
                                                             val existing = activity.supportFragmentManager.findFragmentById(containerId)
                                                             
-                                                            // If scroll mode changed, we MUST recreate the fragment
-                                                            val forceRecreate = lastScrollMode != viewModel.readerScrollMode
-                                                            if (forceRecreate) {
-                                                                lastScrollMode = viewModel.readerScrollMode
-                                                                existing?.let { 
-                                                                    try {
-                                                                        activity.supportFragmentManager.beginTransaction().remove(it).commitAllowingStateLoss() 
-                                                                    } catch (_: Exception) {}
-                                                                }
-                                                            }
-
-                                                            if (existing == null || forceRecreate) {
+                                                            if (existing == null) {
                                                                 try {
                                                                     clearReadiumFragments(activity, containerId)
                                                                     val savedLocator = viewModel.getLastLocator(book?.id ?: -1)
                                                                     val isValidLocator = savedLocator?.let { loc ->
-                                                                        pub.readingOrder.any { link ->
-                                                                            link.href == loc.href || link.href.toString().trimStart('/') == loc.href.toString().trimStart('/')
-                                                                        }
+                                                                        try { pub.get(loc.href) != null } catch (_: Exception) { false }
                                                                     } ?: false
                                                                     val initialLocator = if (isValidLocator) savedLocator else pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
                                                                     
@@ -621,7 +608,7 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                         Text(error, color = Color(bookText))
                                     }
                                 } else if (viewModel.currentPublication != null) {
-                                    val pub = viewModel.currentPublication!!
+                                    val pub = viewModel.currentPublication ?: return@Box
                                     val factory = viewModel.epubNavigatorFactory ?: return@Box
                                     val containerId = R.id.readium_fragment_container
 
@@ -1120,8 +1107,9 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                 IconButton(onClick = {
                                     activeLocator?.let { locator ->
                                         val match = viewModel.bookmarks.find { b ->
-                                            b.href == locator.href || 
-                                            (b.locations.totalProgression != null && locator.locations.totalProgression != null && kotlin.math.abs(b.locations.totalProgression!! - locator.locations.totalProgression!!) < 0.001)
+                                            val bProg = b.locations.totalProgression
+                                            val locProg = locator.locations.totalProgression
+                                            b.href == locator.href || (bProg != null && locProg != null && kotlin.math.abs(bProg - locProg) < 0.001)
                                         }
                                         if (match != null) {
                                             viewModel.removeBookmark(match)
@@ -1132,8 +1120,9 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                 }) {
                                     val isBookmarked = activeLocator?.let { locator ->
                                         viewModel.bookmarks.any { b ->
-                                            b.href == locator.href || 
-                                            (b.locations.totalProgression != null && locator.locations.totalProgression != null && kotlin.math.abs(b.locations.totalProgression!! - locator.locations.totalProgression!!) < 0.001)
+                                            val bProg = b.locations.totalProgression
+                                            val locProg = locator.locations.totalProgression
+                                            b.href == locator.href || (bProg != null && locProg != null && kotlin.math.abs(bProg - locProg) < 0.001)
                                         }
                                     } ?: false
                                     Icon(
