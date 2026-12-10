@@ -1,8 +1,15 @@
 package com.example.bookiereader
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.os.Bundle
+import android.os.Parcel
+import android.os.Parcelable
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -26,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
@@ -44,26 +52,38 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.graphics.createBitmap
-import androidx.core.view.doOnAttach
+import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentContainerView
+import androidx.fragment.app.FragmentManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import org.readium.r2.navigator.Decoration
 import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.navigator.epub.EpubPreferences
+import org.readium.r2.navigator.html.HtmlDecorationTemplate
+import org.readium.r2.navigator.html.HtmlDecorationTemplates
 import org.readium.r2.navigator.input.InputListener
 import org.readium.r2.navigator.input.TapEvent
 import org.readium.r2.navigator.preferences.ColumnCount
 import org.readium.r2.navigator.preferences.Theme
 import org.readium.r2.shared.ExperimentalReadiumApi
 import org.readium.r2.shared.publication.Locator
+import org.readium.r2.shared.publication.services.isRestricted
 import org.readium.r2.shared.util.AbsoluteUrl
 import org.readium.r2.navigator.preferences.Axis
 import org.readium.r2.navigator.preferences.Fit
@@ -75,27 +95,165 @@ import org.readium.adapter.pdfium.navigator.PdfiumPreferences
 import java.io.ByteArrayInputStream
 import kotlin.time.Duration.Companion.milliseconds
 
-private fun clearReadiumFragments(activity: FragmentActivity, containerId: Int) {
+private fun epubFontScale(fontSizePx: Float): Double = (fontSizePx / 18.0).coerceIn(0.5, 3.0)
+
+private object BookieColumnCssStyle : Decoration.Style {
+    override fun describeContents(): Int = 0
+    override fun writeToParcel(dest: Parcel, flags: Int) {}
+
+    @JvmField
+    val CREATOR: Parcelable.Creator<BookieColumnCssStyle> =
+        object : Parcelable.Creator<BookieColumnCssStyle> {
+            override fun createFromParcel(source: Parcel): BookieColumnCssStyle = BookieColumnCssStyle
+            override fun newArray(size: Int): Array<BookieColumnCssStyle?> = arrayOfNulls(size)
+        }
+}
+
+private const val COLUMN_OVERRIDE_CSS = """
+:root:not([style*="readium-scroll-on"])[style*="--USER__colCount: 2"],
+:root:not([style*="readium-scroll-on"])[style*="--USER__colCount:2"] {
+  --RS__colWidth: auto !important;
+  --RS__colCount: 2 !important;
+  -webkit-column-width: auto !important;
+  column-width: auto !important;
+  -webkit-column-count: 2 !important;
+  column-count: 2 !important;
+}
+:root:not([style*="readium-scroll-on"])[style*="--USER__colCount: 1"],
+:root:not([style*="readium-scroll-on"])[style*="--USER__colCount:1"] {
+  --RS__colWidth: 100vw !important;
+  --RS__colCount: 1 !important;
+  -webkit-column-width: 100vw !important;
+  column-width: 100vw !important;
+  -webkit-column-count: 1 !important;
+  column-count: 1 !important;
+}
+@media screen and (min-width: 48em) {
+  :root:not([style*="readium-scroll-on"]):not([style*="--USER__colCount: 1"]):not([style*="--USER__colCount:1"]) {
+    --RS__colWidth: auto !important;
+    --RS__colCount: 2 !important;
+    -webkit-column-width: auto !important;
+    column-width: auto !important;
+    -webkit-column-count: 2 !important;
+    column-count: 2 !important;
+  }
+}
+"""
+
+@OptIn(ExperimentalReadiumApi::class)
+private fun buildEpubNavigatorConfiguration(): EpubNavigatorFragment.Configuration {
+    val templates = HtmlDecorationTemplates.defaultTemplates().apply {
+        set(
+            BookieColumnCssStyle::class,
+            HtmlDecorationTemplate(
+                layout = HtmlDecorationTemplate.Layout.BOUNDS,
+                stylesheet = COLUMN_OVERRIDE_CSS
+            )
+        )
+    }
+    return EpubNavigatorFragment.Configuration(decorationTemplates = templates)
+}
+
+private fun applyWindowBrightness(window: Window?, brightness: Float) {
+    val w = window ?: return
+    val target = if (brightness < 0f) {
+        WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    } else {
+        brightness.coerceIn(0.05f, 1.0f)
+    }
+    val updated = WindowManager.LayoutParams().apply {
+        copyFrom(w.attributes)
+        screenBrightness = target
+    }
+    w.attributes = updated
+}
+
+@OptIn(ExperimentalReadiumApi::class)
+private fun buildEpubPreferences(
+    fontSizePx: Float,
+    readerTheme: String,
+    isSystemDark: Boolean,
+    columnCountMode: String = "Auto"
+): EpubPreferences = EpubPreferences(
+    scroll = false,
+    columnCount = when (columnCountMode) {
+        "Single" -> ColumnCount.ONE
+        "Two" -> ColumnCount.TWO
+        else -> ColumnCount.AUTO
+    },
+    fontSize = epubFontScale(fontSizePx),
+    theme = when (readerTheme) {
+        "Sepia" -> Theme.SEPIA
+        "Dark" -> Theme.DARK
+        "Light" -> Theme.LIGHT
+        "System" -> if (isSystemDark) Theme.DARK else Theme.LIGHT
+        else -> Theme.LIGHT
+    },
+    readingProgression = ReadingProgression.LTR
+)
+
+private fun VisualNavigator?.isReady(): Boolean {
+    val nav = this ?: return false
+    val frag = nav as? Fragment ?: return true
+    return frag.isAdded && !frag.isDetached && !frag.isRemoving && frag.view != null
+}
+
+private fun safeGo(navigator: VisualNavigator?, locator: Locator, animated: Boolean = true) {
+    if (!navigator.isReady()) {
+        Log.w("ReaderScreen", "Ignoring go() because navigator view is not ready")
+        return
+    }
+    try {
+        navigator?.go(locator, animated = animated)
+    } catch (e: Exception) {
+        Log.e("ReaderScreen", "Error navigating to locator", e)
+    }
+}
+
+private suspend fun awaitContainerReady(container: View) {
+    if (!container.isAttachedToWindow) {
+        suspendCancellableCoroutine { cont ->
+            val listener = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    if (cont.isActive) cont.resume(Unit)
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {}
+            }
+            container.addOnAttachStateChangeListener(listener)
+            cont.invokeOnCancellation {
+                container.removeOnAttachStateChangeListener(listener)
+            }
+        }
+    }
+    suspendCancellableCoroutine { cont ->
+        val runnable = Runnable {
+            if (cont.isActive) cont.resume(Unit)
+        }
+        if (!container.post(runnable)) {
+            if (cont.isActive) cont.resume(Unit)
+        }
+        cont.invokeOnCancellation {
+            container.removeCallbacks(runnable)
+        }
+    }
+}
+
+private fun removeReadiumFragment(activity: FragmentActivity, containerId: Int, fragmentTag: String) {
     if (activity.isFinishing || activity.isDestroyed) return
     try {
         val fm = activity.supportFragmentManager
-        val fragmentsToRemove = fm.fragments.filter { frag ->
-            frag != null && frag.isAdded && frag.parentFragmentManager == fm && (
-                frag.id == containerId || 
-                frag is VisualNavigator || 
-                frag.javaClass.name.contains("readium", ignoreCase = true) ||
-                frag.javaClass.name.contains("navigator", ignoreCase = true)
-            )
-        }
-        if (fragmentsToRemove.isNotEmpty()) {
-            val tx = fm.beginTransaction()
-            for (frag in fragmentsToRemove) {
-                tx.remove(frag)
-            }
-            tx.commitNowAllowingStateLoss()
+        if (fm.isDestroyed) return
+        val frag = fm.findFragmentByTag(fragmentTag) ?: fm.findFragmentById(containerId)
+        if (frag != null && frag.isAdded) {
+            fm.beginTransaction()
+                .setReorderingAllowed(true)
+                .remove(frag)
+                .commitAllowingStateLoss()
         }
     } catch (e: Exception) {
-        Log.e("ReaderScreen", "Error clearing Readium fragments", e)
+        Log.e("ReaderScreen", "Error removing Readium fragment", e)
     }
 }
 
@@ -103,7 +261,29 @@ private fun clearReadiumFragments(activity: FragmentActivity, containerId: Int) 
 @Composable
 fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val file = viewModel.currentBookFile
+
+    DisposableEffect(hostView, viewModel.readerKeepScreenOn) {
+        val previous = hostView.keepScreenOn
+        hostView.keepScreenOn = viewModel.readerKeepScreenOn
+        onDispose {
+            hostView.keepScreenOn = previous
+        }
+    }
+
+    DisposableEffect(context, viewModel.readerBrightness) {
+        val window = (context as? Activity)?.window
+        applyWindowBrightness(window, viewModel.readerBrightness)
+        onDispose {}
+    }
+
+    DisposableEffect(context) {
+        onDispose {
+            val window = (context as? Activity)?.window
+            applyWindowBrightness(window, -1f)
+        }
+    }
     val book = viewModel.currentBook
     val readerTheme = viewModel.readerTheme
     val systemColorScheme = MaterialTheme.colorScheme
@@ -146,8 +326,7 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
 
     LaunchedEffect(currentNavigator) {
         val nav = currentNavigator
-        val frag = nav as? androidx.fragment.app.Fragment
-        if (nav != null && (frag == null || frag.isAdded)) {
+        if (nav != null && nav.isReady()) {
             try {
                 nav.currentLocator.collect { locator ->
                     activeLocator = locator
@@ -166,6 +345,7 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                     locator.locations.position?.let { viewModel.currentPageIndex = it - 1 }
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e("ReaderScreen", "Error collecting currentLocator", e)
             }
         }
@@ -182,6 +362,8 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var showControls by rememberSaveable { mutableStateOf(true) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var isScrubbing by remember(book?.id) { mutableStateOf(false) }
+    var scrubValue by remember(book?.id) { mutableFloatStateOf(0f) }
     val bookmarkToDeleteState = remember { mutableStateOf<Locator?>(null) }
     val bookmarkToDelete = bookmarkToDeleteState.value
 
@@ -248,9 +430,9 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
         }
     }
 
-    // Auto-hide controls after 3 seconds, but only if settings are not shown
-    LaunchedEffect(pagerState.currentPage, showControls, showSettings) {
-        if (showControls && !showSettings) {
+    // Auto-hide controls after 3 seconds, but only if settings are not shown or actively scrubbing
+    LaunchedEffect(pagerState.currentPage, showControls, showSettings, isScrubbing) {
+        if (showControls && !showSettings && !isScrubbing) {
             delay(3000.milliseconds)
             showControls = false
         }
@@ -296,7 +478,7 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                 onClick = {},
                                 modifier = Modifier.combinedClickable(
                                     onClick = {
-                                        currentNavigator?.go(locator, animated = true)
+                                        safeGo(currentNavigator, locator)
                                         scope.launch { drawerState.close() }
                                     },
                                     onLongClick = { bookmarkToDeleteState.value = locator }
@@ -327,17 +509,17 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                             },
                             selected = false,
                             onClick = {
-                                if (format == "epub" || format == "pdf") {
+                                if ((format == "epub" || format == "pdf") && viewModel.currentPublication != null) {
                                     val itemLocator = item.locatorJson?.let { Locator.fromJSON(org.json.JSONObject(it)) }
                                     if (itemLocator != null) {
-                                        currentNavigator?.go(itemLocator, animated = true)
+                                        safeGo(currentNavigator, itemLocator)
                                     } else {
                                         val url = org.readium.r2.shared.util.Url(item.href)
                                         val link = if (url != null) viewModel.currentPublication?.linkWithHref(url) else null
                                         if (link != null) {
                                             val locator = viewModel.currentPublication?.locatorFromLink(link)
                                             if (locator != null) {
-                                                currentNavigator?.go(locator, animated = true)
+                                                safeGo(currentNavigator, locator)
                                             }
                                         }
                                     }
@@ -392,98 +574,139 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                     }
                                 } else if (viewModel.pdfNavigatorFactory != null && viewModel.currentPublication != null) {
                                     val pub = viewModel.currentPublication ?: return@Box
-                                    val containerId = R.id.readium_fragment_container
+                                    val containerId = remember(book?.id, pub) { View.generateViewId() }
+                                    val fragmentTag = remember(containerId) { "readium_pdf_$containerId" }
+                                    var containerViewRef by remember(containerId) { mutableStateOf<FragmentContainerView?>(null) }
 
-                                    DisposableEffect(book?.id) {
+                                    DisposableEffect(containerId) {
+                                        val activity = context as? FragmentActivity
+                                        val fm = activity?.supportFragmentManager
+                                        val callbacks = if (fm != null && !fm.isDestroyed) {
+                                            object : FragmentManager.FragmentLifecycleCallbacks() {
+                                                override fun onFragmentViewCreated(
+                                                    fm: FragmentManager,
+                                                    f: Fragment,
+                                                    v: View,
+                                                    savedInstanceState: Bundle?
+                                                ) {
+                                                    if (f.tag == fragmentTag && f is VisualNavigator) {
+                                                        currentNavigator = f
+                                                    }
+                                                }
+
+                                                override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+                                                    if (f.tag == fragmentTag && currentNavigator === f) {
+                                                        currentNavigator = null
+                                                    }
+                                                }
+                                            }.also { fm.registerFragmentLifecycleCallbacks(it, false) }
+                                        } else null
+
                                         onDispose {
-                                            val activity = context as? FragmentActivity
-                                            if (activity != null) {
-                                                clearReadiumFragments(activity, containerId)
+                                            if (callbacks != null && fm != null && !fm.isDestroyed) {
+                                                fm.unregisterFragmentLifecycleCallbacks(callbacks)
                                             }
+                                            if (activity != null) {
+                                                removeReadiumFragment(activity, containerId, fragmentTag)
+                                            }
+                                            currentNavigator = null
+                                        }
+                                    }
+
+                                    LaunchedEffect(containerViewRef, containerId) {
+                                        val container = containerViewRef ?: return@LaunchedEffect
+                                        awaitContainerReady(container)
+                                        if (!container.isAttachedToWindow) return@LaunchedEffect
+                                        val activity = context as? FragmentActivity ?: return@LaunchedEffect
+                                        if (activity.isFinishing || activity.isDestroyed) return@LaunchedEffect
+                                        val fm = activity.supportFragmentManager
+                                        if (fm.isDestroyed) return@LaunchedEffect
+                                        if (activity.findViewById<View>(containerId) !== container) return@LaunchedEffect
+
+                                        if (pub.isRestricted) {
+                                            Log.w("ReaderScreen", "PDF publication is restricted, falling back to legacy renderer")
+                                            viewModel.resetPdfNavigatorFactory()
+                                            return@LaunchedEffect
+                                        }
+
+                                        val existing = fm.findFragmentByTag(fragmentTag) as? VisualNavigator
+                                        if (existing != null) {
+                                            if (existing.isReady()) {
+                                                currentNavigator = existing
+                                            }
+                                            return@LaunchedEffect
+                                        }
+
+                                        try {
+                                            val initialLocator = viewModel.resolveInitialLocator(pub, book)
+
+                                            if (initialLocator != null) {
+                                                // Ensure isRestoring is true before setting up the navigator to prevent immediate saves
+                                                isRestoring = true
+                                                viewModel.currentProgression = initialLocator.locations.totalProgression
+
+                                                val initialPreferences = PdfiumPreferences(
+                                                    scrollAxis = if (viewModel.readerScrollMode == "Horizontal") Axis.HORIZONTAL else Axis.VERTICAL,
+                                                    fit = Fit.CONTAIN,
+                                                    readingProgression = ReadingProgression.LTR
+                                                )
+
+                                                @Suppress("UNCHECKED_CAST")
+                                                val factory = viewModel.pdfNavigatorFactory as PdfNavigatorFactory<*, PdfiumPreferences, *>
+
+                                                val navigatorFactory = factory.createFragmentFactory(
+                                                    initialLocator = initialLocator,
+                                                    initialPreferences = initialPreferences,
+                                                    listener = object : PdfNavigatorFragment.Listener {}
+                                                )
+                                                fm.fragmentFactory = navigatorFactory
+                                                val navigator = navigatorFactory.instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name) as PdfNavigatorFragment<*, *>
+
+                                                navigator.addInputListener(object : InputListener {
+                                                    override fun onTap(event: TapEvent): Boolean {
+                                                        showControls = !showControls
+                                                        return true
+                                                    }
+                                                })
+
+                                                fm.beginTransaction()
+                                                    .setReorderingAllowed(true)
+                                                    .replace(containerId, navigator, fragmentTag)
+                                                    .commitAllowingStateLoss()
+                                            }
+                                        } catch (e: Exception) {
+                                            Log.e("ReaderScreen", "Failed to setup PDF navigator fragment, falling back to legacy renderer", e)
+                                            viewModel.resetPdfNavigatorFactory()
+                                        }
+                                    }
+
+                                    LaunchedEffect(currentNavigator, viewModel.readerScrollMode) {
+                                        @Suppress("UNCHECKED_CAST")
+                                        val pdfNav = currentNavigator as? PdfNavigatorFragment<*, PdfiumPreferences>
+                                        if (pdfNav != null && pdfNav.isReady()) {
+                                            pdfNav.submitPreferences(
+                                                PdfiumPreferences(
+                                                    scrollAxis = if (viewModel.readerScrollMode == "Horizontal") Axis.HORIZONTAL else Axis.VERTICAL,
+                                                    fit = Fit.CONTAIN,
+                                                    readingProgression = ReadingProgression.LTR
+                                                )
+                                            )
                                         }
                                     }
 
                                     Box(modifier = Modifier.fillMaxSize()) {
                                         AndroidView(
-                                            factory = { ctx -> FragmentContainerView(ctx).apply { id = containerId; isSaveEnabled = false } },
-                                            modifier = Modifier.fillMaxSize(),
-                                            update = { containerView ->
-                                                val activity = context as? FragmentActivity
-                                                if (activity != null && !activity.isFinishing && !activity.isDestroyed && viewModel.pdfNavigatorFactory != null) {
-                                                    val setupTask = {
-                                                        if (!activity.isFinishing && !activity.isDestroyed) {
-                                                            val existing = activity.supportFragmentManager.findFragmentById(containerId)
-                                                            
-                                                            if (existing == null) {
-                                                                try {
-                                                                    clearReadiumFragments(activity, containerId)
-                                                                    val savedLocator = viewModel.getLastLocator(book?.id ?: -1)
-                                                                    val isValidLocator = savedLocator?.let { loc ->
-                                                                        try { pub.get(loc.href) != null } catch (_: Exception) { false }
-                                                                    } ?: false
-                                                                    val initialLocator = if (isValidLocator) savedLocator else pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
-                                                                    
-                                                                    if (initialLocator != null) {
-                                                                        // Ensure isRestoring is true before setting up the navigator to prevent immediate saves
-                                                                        isRestoring = true
-                                                                        
-                                                                        viewModel.currentProgression = initialLocator.locations.totalProgression
-
-                                                                        val initialPreferences = PdfiumPreferences(
-                                                                            scrollAxis = if (viewModel.readerScrollMode == "Horizontal") Axis.HORIZONTAL else Axis.VERTICAL,
-                                                                            fit = Fit.CONTAIN,
-                                                                            readingProgression = ReadingProgression.LTR
-                                                                        )
-
-                                                                        @Suppress("UNCHECKED_CAST")
-                                                                        val factory = viewModel.pdfNavigatorFactory as PdfNavigatorFactory<*, PdfiumPreferences, *>
-                                                                        
-                                                                        val navigatorFactory = factory.createFragmentFactory(
-                                                                            initialLocator = initialLocator,
-                                                                            initialPreferences = initialPreferences,
-                                                                            listener = object : PdfNavigatorFragment.Listener {}
-                                                                        )
-                                                                        activity.supportFragmentManager.fragmentFactory = navigatorFactory
-                                                                        val navigator = navigatorFactory.instantiate(activity.classLoader, PdfNavigatorFragment::class.java.name) as PdfNavigatorFragment<*, *>
-
-                                                                        navigator.addInputListener(object : InputListener {
-                                                                            override fun onTap(event: TapEvent): Boolean {
-                                                                                showControls = !showControls
-                                                                                return true
-                                                                            }
-                                                                        })
-                                                                        
-                                                                        activity.supportFragmentManager.beginTransaction()
-                                                                            .replace(containerId, navigator)
-                                                                            .commitNowAllowingStateLoss()
-                                                                        currentNavigator = navigator
-                                                                    }
-                                                                } catch (e: Exception) {
-                                                                    Log.e("ReaderScreen", "Failed to setup PDF navigator fragment, falling back to legacy renderer", e)
-                                                                    viewModel.resetPdfNavigatorFactory()
-                                                                }
-                                                            } else if (existing is VisualNavigator) {
-                                                                currentNavigator = existing
-                                                                if (existing is PdfNavigatorFragment<*, *>) {
-                                                                    @Suppress("UNCHECKED_CAST")
-                                                                    val pdfFrag = existing as PdfNavigatorFragment<*, PdfiumPreferences>
-                                                                    val newPrefs = PdfiumPreferences(
-                                                                        scrollAxis = if (viewModel.readerScrollMode == "Horizontal") Axis.HORIZONTAL else Axis.VERTICAL,
-                                                                        fit = Fit.CONTAIN,
-                                                                        readingProgression = ReadingProgression.LTR
-                                                                    )
-                                                                    pdfFrag.submitPreferences(newPrefs)
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    if (containerView.isAttachedToWindow) {
-                                                        setupTask()
-                                                    } else {
-                                                        containerView.doOnAttach { setupTask() }
-                                                    }
-                                                }
-                                            }
+                                            factory = { ctx ->
+                                                FragmentContainerView(ctx).apply {
+                                                    id = containerId
+                                                    isSaveEnabled = false
+                                                    layoutParams = ViewGroup.LayoutParams(
+                                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                                    )
+                                                }.also { containerViewRef = it }
+                                            },
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 } else {
@@ -558,6 +781,35 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                 },
                                             contentAlignment = Alignment.Center
                                         ) {
+                                            var renderedBitmap by remember(file.absolutePath, pageIndex) {
+                                                mutableStateOf<android.graphics.Bitmap?>(null)
+                                            }
+                                            LaunchedEffect(file.absolutePath, pageIndex) {
+                                                val bmp = withContext(Dispatchers.IO) {
+                                                    try {
+                                                        android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                                                            android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
+                                                                if (pageIndex < renderer.pageCount) {
+                                                                    renderer.openPage(pageIndex).use { page ->
+                                                                        val renderScale = 2.0f
+                                                                        val width = (page.width * renderScale).toInt().coerceAtLeast(1)
+                                                                        val height = (page.height * renderScale).toInt().coerceAtLeast(1)
+                                                                        val bitmap = createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+                                                                        val canvas = android.graphics.Canvas(bitmap)
+                                                                        canvas.drawColor(android.graphics.Color.WHITE)
+                                                                        page.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                                                        bitmap
+                                                                    }
+                                                                } else null
+                                                            }
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        Log.e("ReaderScreen", "Error rendering PDF page", e)
+                                                        null
+                                                    }
+                                                }
+                                                renderedBitmap = bmp
+                                            }
                                             AndroidView(
                                                 factory = { ctx ->
                                                     android.widget.ImageView(ctx).apply {
@@ -569,27 +821,9 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                     }
                                                 },
                                                 update = { imageView ->
-                                                    scope.launch(Dispatchers.IO) {
-                                                        try {
-                                                            val pfd = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
-                                                            val renderer = android.graphics.pdf.PdfRenderer(pfd)
-                                                            if (pageIndex < renderer.pageCount) {
-                                                                val page = renderer.openPage(pageIndex)
-                                                                val renderScale = 3.0f
-                                                                val width = (page.width * renderScale).toInt()
-                                                                val height = (page.height * renderScale).toInt()
-                                                                val bitmap = createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
-                                                                val canvas = android.graphics.Canvas(bitmap)
-                                                                canvas.drawColor(android.graphics.Color.WHITE)
-                                                                page.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                                                withContext(Dispatchers.Main) { imageView.setImageBitmap(bitmap) }
-                                                                page.close()
-                                                            }
-                                                            renderer.close()
-                                                            pfd.close()
-                                                        } catch (e: Exception) {
-                                                            Log.e("ReaderScreen", "Error rendering PDF page", e)
-                                                        }
+                                                    if (imageView.tag !== renderedBitmap) {
+                                                        imageView.setImageBitmap(renderedBitmap)
+                                                        imageView.tag = renderedBitmap
                                                     }
                                                 },
                                                 modifier = Modifier.fillMaxSize()
@@ -610,129 +844,162 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                 } else if (viewModel.currentPublication != null) {
                                     val pub = viewModel.currentPublication ?: return@Box
                                     val factory = viewModel.epubNavigatorFactory ?: return@Box
-                                    val containerId = R.id.readium_fragment_container
+                                    val containerId = remember(book?.id, pub) { View.generateViewId() }
+                                    val fragmentTag = remember(containerId) { "readium_epub_$containerId" }
+                                    var containerViewRef by remember(containerId) { mutableStateOf<FragmentContainerView?>(null) }
 
-                                    DisposableEffect(book?.id) {
+                                    DisposableEffect(containerId) {
+                                        val activity = context as? FragmentActivity
+                                        val fm = activity?.supportFragmentManager
+                                        val callbacks = if (fm != null && !fm.isDestroyed) {
+                                            object : FragmentManager.FragmentLifecycleCallbacks() {
+                                                override fun onFragmentViewCreated(
+                                                    fm: FragmentManager,
+                                                    f: Fragment,
+                                                    v: View,
+                                                    savedInstanceState: Bundle?
+                                                ) {
+                                                    if (f.tag == fragmentTag && f is VisualNavigator) {
+                                                        currentNavigator = f
+                                                    }
+                                                }
+
+                                                override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+                                                    if (f.tag == fragmentTag && currentNavigator === f) {
+                                                        currentNavigator = null
+                                                    }
+                                                }
+                                            }.also { fm.registerFragmentLifecycleCallbacks(it, false) }
+                                        } else null
+
                                         onDispose {
-                                            val activity = context as? FragmentActivity
-                                            if (activity != null) {
-                                                clearReadiumFragments(activity, containerId)
+                                            if (callbacks != null && fm != null && !fm.isDestroyed) {
+                                                fm.unregisterFragmentLifecycleCallbacks(callbacks)
                                             }
+                                            if (activity != null) {
+                                                removeReadiumFragment(activity, containerId, fragmentTag)
+                                            }
+                                            currentNavigator = null
+                                        }
+                                    }
+
+                                    LaunchedEffect(containerViewRef, containerId) {
+                                        val container = containerViewRef ?: return@LaunchedEffect
+                                        awaitContainerReady(container)
+                                        if (!container.isAttachedToWindow) return@LaunchedEffect
+                                        val activity = context as? FragmentActivity ?: return@LaunchedEffect
+                                        if (activity.isFinishing || activity.isDestroyed) return@LaunchedEffect
+                                        val fm = activity.supportFragmentManager
+                                        if (fm.isDestroyed) return@LaunchedEffect
+                                        if (activity.findViewById<View>(containerId) !== container) return@LaunchedEffect
+
+                                        if (pub.isRestricted) {
+                                            Log.w("ReaderScreen", "EPUB publication is restricted, skipping EpubNavigatorFragment")
+                                            return@LaunchedEffect
+                                        }
+
+                                        val existing = fm.findFragmentByTag(fragmentTag) as? EpubNavigatorFragment
+                                        if (existing != null) {
+                                            if (existing.isReady()) {
+                                                currentNavigator = existing
+                                            }
+                                            return@LaunchedEffect
+                                        }
+
+                                        try {
+                                            val initialLocator = viewModel.resolveInitialLocator(pub, book)
+
+                                            if (initialLocator != null) {
+                                                // Ensure isRestoring is true before setting up the navigator to prevent immediate saves
+                                                isRestoring = true
+
+                                                val initialProgression = initialLocator.locations.totalProgression
+                                                if (initialProgression != null) {
+                                                    viewModel.currentProgression = initialProgression
+                                                } else {
+                                                    viewModel.currentProgression = viewModel.calculateFallbackProgress(pub, initialLocator)
+                                                }
+
+                                                val initialPreferences = buildEpubPreferences(
+                                                    viewModel.readerFontSize,
+                                                    readerTheme,
+                                                    isSystemDark,
+                                                    viewModel.readerColumnCount
+                                                )
+
+                                                val paginationListener = object : EpubNavigatorFragment.PaginationListener {
+                                                    override fun onPageChanged(pageIndex: Int, totalPages: Int, locator: Locator) {
+                                                        if (isRestoring) return
+
+                                                        viewModel.currentPageIndex = pageIndex
+                                                        val totalProgression = locator.locations.totalProgression
+                                                        if (totalProgression != null) {
+                                                            viewModel.currentProgression = totalProgression
+                                                            viewModel.saveReadingProgress(locator)
+                                                        } else {
+                                                            val fallback = viewModel.calculateFallbackProgress(viewModel.currentPublication, locator)
+                                                            viewModel.currentProgression = fallback
+                                                            viewModel.saveReadingProgress(locator, fallback)
+                                                        }
+                                                    }
+                                                }
+
+                                                val listener = object : EpubNavigatorFragment.Listener {
+                                                    override fun onExternalLinkActivated(url: AbsoluteUrl) {}
+                                                }
+
+                                                val navigatorFactory = factory.createFragmentFactory(
+                                                    initialLocator = initialLocator,
+                                                    initialPreferences = initialPreferences,
+                                                    listener = listener,
+                                                    paginationListener = paginationListener,
+                                                    configuration = buildEpubNavigatorConfiguration()
+                                                )
+                                                fm.fragmentFactory = navigatorFactory
+                                                val navigator = navigatorFactory.instantiate(activity.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment
+                                                navigator.addInputListener(object : InputListener {
+                                                    override fun onTap(event: TapEvent): Boolean {
+                                                        showControls = !showControls
+                                                        return true
+                                                    }
+                                                })
+                                                fm.beginTransaction()
+                                                    .setReorderingAllowed(true)
+                                                    .replace(containerId, navigator, fragmentTag)
+                                                    .commitAllowingStateLoss()
+                                            }
+                                        } catch (e: Exception) {
+                                            Log.e("ReaderScreen", "Failed to setup EPUB navigator fragment", e)
+                                        }
+                                    }
+
+                                    LaunchedEffect(currentNavigator, viewModel.readerFontSize, readerTheme, isSystemDark, viewModel.readerColumnCount) {
+                                        val epubNav = currentNavigator as? EpubNavigatorFragment
+                                        if (epubNav != null && epubNav.isReady()) {
+                                            epubNav.submitPreferences(
+                                                buildEpubPreferences(
+                                                    viewModel.readerFontSize,
+                                                    readerTheme,
+                                                    isSystemDark,
+                                                    viewModel.readerColumnCount
+                                                )
+                                            )
                                         }
                                     }
 
                                     Box(modifier = Modifier.fillMaxSize()) {
                                         AndroidView(
-                                            factory = { ctx -> FragmentContainerView(ctx).apply { id = containerId; isSaveEnabled = false } },
-                                            modifier = Modifier.fillMaxSize(),
-                                            update = { containerView ->
-                                                val activity = context as? FragmentActivity
-                                                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                                                    val setupTask = {
-                                                        if (!activity.isFinishing && !activity.isDestroyed) {
-                                                            val existing = activity.supportFragmentManager.findFragmentById(containerId) as? EpubNavigatorFragment
-                                                            if (existing == null) {
-                                                                try {
-                                                                    clearReadiumFragments(activity, containerId)
-                                                                    val savedLocator = viewModel.getLastLocator(book?.id ?: -1)
-                                                                    val initialLocator = savedLocator 
-                                                                        ?: pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
-                                                                    
-                                                                    if (initialLocator != null) {
-                                                                        // Ensure isRestoring is true before setting up the navigator to prevent immediate saves
-                                                                        isRestoring = true
-                                                                        
-                                                                        val initialProgression = initialLocator.locations.totalProgression
-                                                                        if (initialProgression != null) {
-                                                                            viewModel.currentProgression = initialProgression
-                                                                        } else {
-                                                                            viewModel.currentProgression = viewModel.calculateFallbackProgress(pub, initialLocator)
-                                                                        }
-
-                                                                        val initialPreferences = EpubPreferences(
-                                                                            scroll = false,
-                                                                            columnCount = ColumnCount.AUTO,
-                                                                            fontSize = viewModel.readerFontSize.toDouble(),
-                                                                            theme = when (readerTheme) {
-                                                                                "Sepia" -> Theme.SEPIA
-                                                                                "Dark" -> Theme.DARK
-                                                                                "Light" -> Theme.LIGHT
-                                                                                "System" -> if (isSystemDark) Theme.DARK else Theme.LIGHT
-                                                                                else -> Theme.LIGHT
-                                                                            },
-                                                                            readingProgression = ReadingProgression.LTR
-                                                                        )
-
-                                                                        val paginationListener = object : EpubNavigatorFragment.PaginationListener {
-                                                                            override fun onPageChanged(pageIndex: Int, totalPages: Int, locator: Locator) {
-                                                                                if (isRestoring) return
-
-                                                                                viewModel.currentPageIndex = pageIndex
-                                                                                val totalProgression = locator.locations.totalProgression
-                                                                                if (totalProgression != null) {
-                                                                                    viewModel.currentProgression = totalProgression
-                                                                                    viewModel.saveReadingProgress(locator)
-                                                                                } else {
-                                                                                    val fallback = viewModel.calculateFallbackProgress(viewModel.currentPublication, locator)
-                                                                                    viewModel.currentProgression = fallback
-                                                                                    viewModel.saveReadingProgress(locator, fallback)
-                                                                                }
-                                                                            }
-                                                                        }
-
-                                                                        val listener = object : EpubNavigatorFragment.Listener {
-                                                                            override fun onExternalLinkActivated(url: AbsoluteUrl) {}
-                                                                        }
-
-                                                                        val navigatorFactory = factory.createFragmentFactory(
-                                                                            initialLocator = initialLocator,
-                                                                            initialPreferences = initialPreferences,
-                                                                            listener = listener,
-                                                                            paginationListener = paginationListener
-                                                                        )
-                                                                        activity.supportFragmentManager.fragmentFactory = navigatorFactory
-                                                                        val navigator = navigatorFactory.instantiate(activity.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment
-                                                                        navigator.addInputListener(object : InputListener {
-                                                                            override fun onTap(event: TapEvent): Boolean {
-                                                                                showControls = !showControls
-                                                                                return true
-                                                                            }
-                                                                        })
-                                                                        activity.supportFragmentManager.beginTransaction()
-                                                                            .replace(containerId, navigator)
-                                                                            .commitNowAllowingStateLoss()
-                                                                        activity.supportFragmentManager.executePendingTransactions()
-                                                                        currentNavigator = navigator
-                                                                    }
-                                                                } catch (e: Exception) {
-                                                                    Log.e("ReaderScreen", "Failed to setup EPUB navigator fragment", e)
-                                                                }
-                                                            } else {
-                                                                currentNavigator = existing
-                                                                val newPrefs = EpubPreferences(
-                                                                    scroll = false,
-                                                                    columnCount = ColumnCount.AUTO,
-                                                                    fontSize = viewModel.readerFontSize.toDouble(),
-                                                                    theme = when (readerTheme) {
-                                                                        "Sepia" -> Theme.SEPIA
-                                                                        "Dark" -> Theme.DARK
-                                                                        "Light" -> Theme.LIGHT
-                                                                        "System" -> if (isSystemDark) Theme.DARK else Theme.LIGHT
-                                                                        else -> Theme.LIGHT
-                                                                    },
-                                                                    readingProgression = ReadingProgression.LTR
-                                                                )
-                                                                existing.submitPreferences(newPrefs)
-                                                            }
-                                                        }
-                                                    }
-                                                    if (containerView.isAttachedToWindow) {
-                                                        setupTask()
-                                                    } else {
-                                                        containerView.doOnAttach { setupTask() }
-                                                    }
-                                                }
-                                            }
+                                            factory = { ctx ->
+                                                FragmentContainerView(ctx).apply {
+                                                    id = containerId
+                                                    isSaveEnabled = false
+                                                    layoutParams = ViewGroup.LayoutParams(
+                                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                                    )
+                                                }.also { containerViewRef = it }
+                                            },
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 } else if (viewModel.readerPages.isNotEmpty()) {
@@ -822,7 +1089,10 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
 
                                                                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                                         val url = request?.url?.toString() ?: return null
-                                                                        if (url.startsWith("http") || url.startsWith("https")) return null
+                                                                        // Block external network requests from offline book HTML
+                                                                        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                                                                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                                                        }
                                                                         val epub = viewModel.currentEpubBook
                                                                         val mobi = viewModel.currentMobiData
                                                                         var path = url.substringAfter("file://").trimStart('/')
@@ -866,13 +1136,13 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                                 @SuppressLint("SetJavaScriptEnabled")
                                                                 settings.apply {
                                                                     javaScriptEnabled = true
-                                                                    domStorageEnabled = true
+                                                                    domStorageEnabled = false
                                                                     defaultTextEncodingName = "utf-8"
                                                                     layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                                                                     textZoom = 100
-                                                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                                                    allowFileAccess = true
-                                                                    allowContentAccess = true
+                                                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                                                    allowFileAccess = false
+                                                                    allowContentAccess = false
                                                                 }
                                                             }
                                                         },
@@ -995,7 +1265,10 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
 
                                                                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                                         val url = request?.url?.toString() ?: return null
-                                                                        if (url.startsWith("http") || url.startsWith("https")) return null
+                                                                        // Block external network requests from offline book HTML
+                                                                        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                                                                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                                                        }
                                                                         val epub = viewModel.currentEpubBook
                                                                         val mobi = viewModel.currentMobiData
                                                                         var path = url.substringAfter("file://").trimStart('/')
@@ -1039,13 +1312,13 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                                                 @SuppressLint("SetJavaScriptEnabled")
                                                                 settings.apply {
                                                                     javaScriptEnabled = true
-                                                                    domStorageEnabled = true
+                                                                    domStorageEnabled = false
                                                                     defaultTextEncodingName = "utf-8"
                                                                     layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                                                                     textZoom = 100
-                                                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                                                    allowFileAccess = true
-                                                                    allowContentAccess = true
+                                                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                                                    allowFileAccess = false
+                                                                    allowContentAccess = false
                                                                 }
                                                             }
                                                         },
@@ -1138,35 +1411,178 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                     )
                 }
 
-                // Page counter overlay
+                // Bottom scrubber & progress overlay
                 AnimatedVisibility(
                     visible = showControls,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
+                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    Surface(
-                        color = Color(uiBg).copy(alpha = 0.9f),
-                        shape = MaterialTheme.shapes.medium,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(uiText).copy(alpha = 0.1f)),
-                        shadowElevation = 4.dp
+                    val currentBookFormat = book?.format?.lowercase() ?: ""
+                    val currentProgress = when {
+                        currentNavigator != null -> (viewModel.currentProgression ?: 0.0).coerceIn(0.0, 1.0)
+                        viewModel.totalPagesCount > 1 -> (pagerState.currentPage.toDouble() / (viewModel.totalPagesCount - 1).toDouble()).coerceIn(0.0, 1.0)
+                        else -> 0.0
+                    }
+                    val shownProgress = if (isScrubbing) scrubValue.toDouble() else currentProgress
+                    val pct = (shownProgress * 100).toInt().coerceIn(0, 100)
+
+                    val previewPage = if (isScrubbing && viewModel.totalPagesCount > 1) {
+                        kotlin.math.round(shownProgress * (viewModel.totalPagesCount - 1)).toInt()
+                            .coerceIn(0, viewModel.totalPagesCount - 1)
+                    } else {
+                        pagerState.currentPage
+                    }
+
+                    val previewChapter = if (currentNavigator != null) {
+                        val indexedTitle = BookViewModel.findChapterForProgression(
+                            viewModel.readerChapterMarkers,
+                            shownProgress
+                        )
+                        if (isScrubbing) {
+                            indexedTitle ?: activeLocator?.title?.takeIf { it.isNotBlank() } ?: ""
+                        } else {
+                            activeLocator?.title?.takeIf { it.isNotBlank() } ?: indexedTitle ?: ""
+                        }
+                    } else if (viewModel.readerToc.isNotEmpty() && viewModel.totalPagesCount > 1) {
+                        val chapterIdx = viewModel.getChapterAndPage(previewPage).first
+                        viewModel.readerToc.lastOrNull { it.pageIndex in 0..chapterIdx }?.title ?: ""
+                    } else {
+                        ""
+                    }
+
+                    val previewPositionLabel = when {
+                        currentBookFormat == "pdf" && viewModel.readerPages.isNotEmpty() -> {
+                            val totalPdf = viewModel.readerPages.size
+                            val pageNum = if (isScrubbing) {
+                                (kotlin.math.round(shownProgress * (totalPdf - 1)).toInt() + 1).coerceIn(1, totalPdf)
+                            } else {
+                                (viewModel.currentPageIndex + 1).coerceIn(1, totalPdf)
+                            }
+                            stringResource(R.string.reader_page_number, pageNum, totalPdf) + " · $pct%"
+                        }
+                        currentNavigator != null && viewModel.readerTotalPositions > 0 -> {
+                            val totalPos = viewModel.readerTotalPositions
+                            val posNum = if (isScrubbing) {
+                                (kotlin.math.round(shownProgress * (totalPos - 1)).toInt() + 1).coerceIn(1, totalPos)
+                            } else {
+                                (activeLocator?.locations?.position
+                                    ?: (kotlin.math.round(shownProgress * (totalPos - 1)).toInt() + 1))
+                                    .coerceIn(1, totalPos)
+                            }
+                            stringResource(R.string.reader_page_number, posNum, totalPos) + " · $pct%"
+                        }
+                        currentNavigator != null -> stringResource(R.string.reader_progress_percent, pct)
+                        else -> stringResource(R.string.reader_page_number, previewPage + 1, viewModel.totalPagesCount) + " · $pct%"
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        val currentBookFormat = book?.format?.lowercase() ?: ""
-                        
-                        val displayProgress = when {
-                            currentNavigator != null -> viewModel.currentProgression ?: 0.0
-                            viewModel.totalPagesCount > 1 -> (pagerState.currentPage.toDouble() / (viewModel.totalPagesCount - 1).toDouble())
-                            else -> 0.0
+                        if (isScrubbing) {
+                            Surface(
+                                modifier = Modifier.padding(bottom = 8.dp),
+                                color = Color(uiBg).copy(alpha = 0.96f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(uiText).copy(alpha = 0.14f)),
+                                shadowElevation = 6.dp
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    if (previewChapter.isNotBlank()) {
+                                        Text(
+                                            text = previewChapter,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(uiText),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                    }
+                                    Text(
+                                        text = previewPositionLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                         }
 
-                        Text(
-                            text = if (currentBookFormat == "epub" || currentBookFormat == "pdf") 
-                                stringResource(R.string.reader_progress_percent, (displayProgress * 100).toInt().coerceIn(0, 100))
-                                else stringResource(R.string.reader_page_number, pagerState.currentPage + 1, viewModel.totalPagesCount),
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color(uiText)
-                        )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = Color(uiBg).copy(alpha = 0.94f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(uiText).copy(alpha = 0.12f)),
+                            shadowElevation = 6.dp
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = previewChapter,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(uiText).copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = previewPositionLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(uiText)
+                                    )
+                                }
+                                Slider(
+                                    value = shownProgress.toFloat().coerceIn(0f, 1f),
+                                    onValueChange = { value ->
+                                        isScrubbing = true
+                                        scrubValue = value.coerceIn(0f, 1f)
+                                    },
+                                    onValueChangeFinished = {
+                                        val targetFraction = scrubValue.toDouble().coerceIn(0.0, 1.0)
+                                        val nav = currentNavigator
+                                        val pub = viewModel.currentPublication
+                                        scope.launch {
+                                            try {
+                                                if (nav != null && pub != null) {
+                                                    val targetLocator = viewModel.locateForScrub(pub, targetFraction)
+                                                    if (targetLocator != null) {
+                                                        viewModel.currentProgression =
+                                                            targetLocator.locations.totalProgression ?: targetFraction
+                                                        safeGo(nav, targetLocator, animated = false)
+                                                    }
+                                                } else if (viewModel.totalPagesCount > 1) {
+                                                    val targetPage = kotlin.math.round(
+                                                        targetFraction * (viewModel.totalPagesCount - 1)
+                                                    ).toInt().coerceIn(0, viewModel.totalPagesCount - 1)
+                                                    pagerState.scrollToPage(targetPage)
+                                                }
+                                            } finally {
+                                                isScrubbing = false
+                                            }
+                                        }
+                                    },
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1243,6 +1659,106 @@ fun ReaderScreen(viewModel: BookViewModel, onBack: () -> Unit) {
                                     }
                                 }
                             }
+                        }
+
+                        if (fmt == "epub") {
+                            Spacer(Modifier.height(16.dp))
+                            Text(stringResource(R.string.column_count_label), style = MaterialTheme.typography.bodyMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    "Auto" to R.string.column_count_auto,
+                                    "Single" to R.string.column_count_single,
+                                    "Two" to R.string.column_count_two
+                                ).forEach { (mode, labelRes) ->
+                                    FilterChip(
+                                        modifier = Modifier.weight(1f),
+                                        selected = viewModel.readerColumnCount == mode,
+                                        onClick = { viewModel.updateReaderColumnCount(mode) },
+                                        label = { Text(stringResource(labelRes), modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 1) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                        val activityWindow = (context as? Activity)?.window
+                        DisposableEffect(dialogWindow, viewModel.readerBrightness) {
+                            applyWindowBrightness(dialogWindow, viewModel.readerBrightness)
+                            onDispose {}
+                        }
+                        var brightnessDraft by remember(showSettings, viewModel.readerBrightness) {
+                            mutableFloatStateOf(
+                                if (viewModel.readerBrightness < 0f) 0.5f else viewModel.readerBrightness
+                            )
+                        }
+                        var isDraggingBrightness by remember(showSettings) { mutableStateOf(false) }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            val brightnessText = if (isDraggingBrightness || viewModel.readerBrightness >= 0f) {
+                                "${stringResource(R.string.brightness_label)}: ${(brightnessDraft * 100).toInt()}%"
+                            } else {
+                                stringResource(R.string.brightness_label)
+                            }
+                            Text(brightnessText, style = MaterialTheme.typography.bodyMedium)
+                            if (viewModel.readerBrightness >= 0f || isDraggingBrightness) {
+                                TextButton(
+                                    onClick = {
+                                        isDraggingBrightness = false
+                                        viewModel.updateReaderBrightness(-1f)
+                                        applyWindowBrightness(dialogWindow, -1f)
+                                        applyWindowBrightness(activityWindow, -1f)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(stringResource(R.string.brightness_system))
+                                }
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.brightness_system),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                        Slider(
+                            value = brightnessDraft,
+                            onValueChange = { value ->
+                                val clamped = value.coerceIn(0.05f, 1.0f)
+                                isDraggingBrightness = true
+                                brightnessDraft = clamped
+                                applyWindowBrightness(dialogWindow, clamped)
+                                applyWindowBrightness(activityWindow, clamped)
+                            },
+                            onValueChangeFinished = {
+                                isDraggingBrightness = false
+                                viewModel.updateReaderBrightness(brightnessDraft)
+                            },
+                            valueRange = 0.05f..1.0f,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.keep_screen_on_label),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = viewModel.readerKeepScreenOn,
+                                onCheckedChange = { viewModel.updateReaderKeepScreenOn(it) }
+                            )
                         }
                     }
                 },

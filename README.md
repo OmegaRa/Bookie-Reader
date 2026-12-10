@@ -4,37 +4,46 @@ Bookie Reader is a modern, lightweight, and feature-rich Android e-book and audi
 
 ## ✨ Features
 
-- **Multi-format Support:** Seamlessly read EPUB, PDF, MOBI, and AZW3 files.
-- **Audiobook Playback:** Built-in audiobook player supporting chapter navigation, narrator metadata, customizable playback speed (0.5x to 2.0x), and quick seek skipping.
-- **Server Sync & Progress Saving:** Connect to your personal Bookie or Bookie-Plus server to sync both reading and audiobook listening progress.
-- **Local Import:** Add books directly from your device's storage.
+- **Multi-format Support:** Seamlessly read EPUB, PDF, MOBI, and AZW3 files powered by Readium Kotlin Toolkit (with automatic non-linear cover page handling) and legacy fallbacks.
+- **Audiobook Playback:**
+  - Built-in audiobook player supporting chapter navigation, narrator metadata, customizable playback speed (`0.5x` to `2.0x`), and 15-second skip controls.
+  - Persistent bottom **Mini Player** bar when backing out to the library.
+  - System notification and lock-screen media controls (`MediaSession` + foreground playback service).
+  - **Sleep Timer** with timed countdown or **End of Chapter** stop mode.
+- **Server Sync, Offline Downloads & Progress Saving:**
+  - Connect to your personal Bookie or Bookie-Plus server to sync reading and audiobook progress automatically, with encrypted local session storage.
+  - Download books and audiobooks for offline reading/listening.
+  - **Continue Reading** bar on the library screen that resumes at your exact saved location, with long-press progress reset.
+  - **Local Import:** Add EPUB, PDF, MOBI, and AZW3 books directly from device storage.
 - **Customizable Reading Experience:**
-  - Adjustable font sizes.
-  - Multiple themes (Light, Sepia, Dark, and System).
-  - Flexible scroll modes (Horizontal and Vertical for PDFs).
+  - **In-Book Progress Scrubber** slider with live destination chapter title, page/position, and percentage preview.
+  - **Foldable & Tablet Page Columns:** Switch EPUB layout between **Auto**, **Single**, and **Two-Page** spreads.
+  - **In-Reader Brightness & Keep Screen On:** Dedicated reader brightness slider (with quick **System** reset) and Keep Screen On toggle.
+  - Adjustable font sizes, themes (Light, Sepia, Dark, and System), Table of Contents drawer, and Bookmarks.
+  - Flexible PDF scroll modes (Horizontal page-by-page swiping and Vertical continuous scroll).
 - **Library Management:**
-  - Search by title, author, series, or tags.
-  - Sort and filter by tags.
-  - Grid and List view toggles.
-- **Modern UI:** Built entirely with Jetpack Compose for a smooth, native feel.
-- **Scales to any size screen**
+  - Instant search by title, author, series, tags, or file format (`epub`, `pdf`, `audiobook`, etc.).
+  - Filter by **Downloaded**, **File Type**, **Reading Status** (In Progress / Unread / Completed), and **Tags**.
+  - **Series Grouping** view with dedicated series cards, numeric reading-order drill-down, and standalone book section.
+  - Sort by Title, Author, Series, Tag, or Type, plus uniform Grid and List view toggles.
+- **Modern UI:** Built with Jetpack Compose and Material 3, scaling cleanly from folded phones to unfolded foldables, tablets, and desktop windows.
 
 ## 📸 Screenshots
 
 <p align="center">
-  <img width="280" height="624" alt="Dark Mode" src="https://github.com/user-attachments/assets/8064e68a-b409-4e71-818c-fa5a0d2d2362" />
-  <img width="280" height="624" alt="Light Mode" src="https://github.com/user-attachments/assets/28a7c502-127e-4774-8138-2c9cbff37a70" />
-  <img width="280" height="624" alt="Settings Screen" src="https://github.com/user-attachments/assets/ac0fdf25-2fb3-44e3-a453-263a0a825430" />
+  <img width="840" height="355" alt="Dark and Light Mode — Grid expands up to any size" src="docs/screenshots/wide-grid.png" />
 </p>
 
 <p align="center">
-  <img width="280" height="624" alt="EPUB Reader Settings" src="https://github.com/user-attachments/assets/40f6f54d-6b1c-418a-8260-f0f0c96eb020" />
-  <img width="280" height="624" alt="PDF Reader Settings" src="https://github.com/user-attachments/assets/85b0671f-3e0e-4d2f-b57c-b41ad7cefe06" />
-  <img width="280" height="624" alt="Table of Contents" src="https://github.com/user-attachments/assets/11c317c6-97ab-49ff-bb86-79d3096ee6c7" />
+  <img width="280" height="624" alt="Dark Mode" src="docs/screenshots/dark-mode.png" />
+  <img width="280" height="624" alt="Light Mode" src="docs/screenshots/light-mode.png" />
+  <img width="280" height="624" alt="Settings Screen" src="docs/screenshots/settings.png" />
 </p>
 
 <p align="center">
-  <img width="840" height="355" alt="Grid expands up to any size" src="https://github.com/user-attachments/assets/db9e78ad-edc5-4275-a23d-cf9fd6dd89af" />
+  <img width="280" height="624" alt="EPUB Reader Settings" src="docs/screenshots/epub-reader-settings.png" />
+  <img width="280" height="624" alt="PDF Reader Settings" src="docs/screenshots/pdf-reader-settings.png" />
+  <img width="280" height="624" alt="Table of Contents" src="docs/screenshots/toc.png" />
 </p>
 
 ## 🛠 Tech Stack

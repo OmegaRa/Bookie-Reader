@@ -13,6 +13,9 @@ interface ApiService {
     @POST("auth/login") // Relative to /api, this becomes /api/auth/login
     suspend fun login(@Body request: LoginRequest): Response<Unit>
 
+    @POST("auth/logout") // Relative to /api, this becomes /api/auth/logout
+    suspend fun logout(): Response<Unit>
+
     @GET("books") // Relative to /api, this becomes /api/books
     suspend fun getBooks(
         @retrofit2.http.Query("page") page: Int = 1,

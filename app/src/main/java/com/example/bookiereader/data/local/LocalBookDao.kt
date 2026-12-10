@@ -25,4 +25,7 @@ interface LocalBookDao {
 
     @Query("UPDATE local_books SET progress = :progress WHERE id = :bookId")
     suspend fun updateProgress(bookId: Int, progress: Float)
+
+    @Query("UPDATE local_books SET progress = :progress, progressLocation = :progressLocation WHERE id = :bookId")
+    suspend fun updateAudioProgress(bookId: Int, progress: Float, progressLocation: String)
 }

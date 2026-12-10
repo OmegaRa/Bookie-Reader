@@ -1,5 +1,10 @@
 package com.example.bookiereader
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -25,6 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 
@@ -48,17 +54,45 @@ fun AudioPlayerScreen(
     val application = context.applicationContext as BookieReaderApplication
     val imageLoader = application.imageLoader
 
-    val coverUrl = viewModel.baseUrl + "books/" + book.id + "/cover" +
-            if (viewModel.sessionCacheBuster.isNotEmpty()) "?v=${viewModel.sessionCacheBuster}" else ""
+    val localCover = if (viewModel.isBookDownloaded(book.id)) viewModel.getLocalBookCover(book.id) else null
+    val coverModel: Any = localCover ?: (viewModel.baseUrl + "books/" + book.id + "/cover" +
+            if (viewModel.sessionCacheBuster.isNotEmpty()) "?v=${viewModel.sessionCacheBuster}" else "")
 
     var showChapterDialog by rememberSaveable { mutableStateOf(value = false) }
     var showSpeedDialog by rememberSaveable { mutableStateOf(value = false) }
+    var showSleepTimerDialog by rememberSaveable { mutableStateOf(value = false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(viewModel.errorMessage) {
+        val msg = viewModel.errorMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearError()
+        }
+    }
 
     // Drag-to-seek support
     var sliderDraggingValue by remember { mutableStateOf<Float?>(null) }
 
     Scaffold(
         containerColor = colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -70,6 +104,40 @@ fun AudioPlayerScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
+                actions = {
+                    val timerLabel = BookViewModel.formatSleepTimer(
+                        viewModel.sleepTimerRemainingSeconds,
+                        viewModel.sleepTimerEndOfChapter
+                    )
+                    if (viewModel.isSleepTimerActive) {
+                        TextButton(onClick = { showSleepTimerDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Bedtime,
+                                contentDescription = stringResource(R.string.sleep_timer),
+                                tint = colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (viewModel.sleepTimerEndOfChapter) {
+                                    stringResource(R.string.sleep_timer_chapter_short)
+                                } else {
+                                    timerLabel
+                                },
+                                color = colorScheme.primary,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        IconButton(onClick = { showSleepTimerDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Bedtime,
+                                contentDescription = stringResource(R.string.sleep_timer)
+                            )
+                        }
                     }
                 }
             )
@@ -93,7 +161,7 @@ fun AudioPlayerScreen(
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(coverUrl)
+                        .data(coverModel)
                         .crossfade(true)
                         .build(),
                     imageLoader = imageLoader,
@@ -286,17 +354,7 @@ fun AudioPlayerScreen(
                 // Play / Pause FAB
                 FloatingActionButton(
                     onClick = {
-                        if (!viewModel.isAudioLoading) {
-                            if (viewModel.isAudioPlaying) {
-                                viewModel.pauseAudiobook()
-                            } else {
-                                if (viewModel.currentPlayingAudiobook != null && !viewModel.isAudioPlaying) {
-                                    viewModel.playAudiobook(context, book)
-                                } else {
-                                    viewModel.resumeAudiobook()
-                                }
-                            }
-                        }
+                        viewModel.toggleAudiobookPlayback(context, book)
                     },
                     containerColor = colorScheme.primary,
                     contentColor = colorScheme.onPrimary,
@@ -425,6 +483,95 @@ fun AudioPlayerScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSpeedDialog = false }) {
+                    Text(stringResource(R.string.close))
+                }
+            }
+        )
+    }
+
+    // Sleep Timer Dialog
+    if (showSleepTimerDialog) {
+        AlertDialog(
+            onDismissRequest = { showSleepTimerDialog = false },
+            title = { Text(stringResource(R.string.sleep_timer), fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val isOff = !viewModel.isSleepTimerActive
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isOff) colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
+                            .clickable {
+                                viewModel.cancelSleepTimer()
+                                showSleepTimerDialog = false
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.sleep_timer_off),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (isOff) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isOff) colorScheme.primary else colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (isOff) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = colorScheme.primary, modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    listOf(5, 15, 30, 45, 60).forEach { minutes ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    viewModel.setSleepTimerMinutes(minutes)
+                                    showSleepTimerDialog = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.sleep_timer_minutes, minutes),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (viewModel.audioChapters.isNotEmpty()) {
+                        val isEndOfChapter = viewModel.sleepTimerEndOfChapter
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isEndOfChapter) colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
+                                .clickable {
+                                    viewModel.setSleepTimerEndOfChapter()
+                                    showSleepTimerDialog = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.sleep_timer_end_of_chapter),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isEndOfChapter) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isEndOfChapter) colorScheme.primary else colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isEndOfChapter) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = colorScheme.primary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSleepTimerDialog = false }) {
                     Text(stringResource(R.string.close))
                 }
             }

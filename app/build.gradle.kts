@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.bookiereader"
         minSdk = 24
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.2.5"
+        versionCode = 13
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -79,6 +79,7 @@ dependencies {
     implementation(libs.readium.adapter.pdfium)
     implementation(libs.readium.adapter.pdfium.document)
     implementation(libs.readium.adapter.pdfium.navigator)
+    implementation("com.github.marain87:AndroidPdfViewer:3.2.8")
     // implementation(libs.barteksc.pdf.viewer) // Removed due to conflict with Readium's transitive dependency (marain87 fork)
     // implementation(libs.pdfium.android)
     // implementation(libs.pdf.viewer.androidx)

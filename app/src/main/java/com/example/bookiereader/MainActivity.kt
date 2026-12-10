@@ -13,13 +13,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -38,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
@@ -45,6 +55,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.bookiereader.security.SecurityUtils
 import com.example.bookiereader.ui.theme.BookieReaderTheme
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
@@ -77,12 +88,22 @@ class MainActivity : FragmentActivity() {
                 ) {
                     val navController = rememberNavController()
 
+                    // Redirect to login if an active session expires (e.g. 401 from server)
+                    LaunchedEffect(viewModel.isLoggedIn) {
+                        val currentRoute = navController.currentBackStackEntry?.destination?.route
+                        if (!viewModel.isLoggedIn && currentRoute != null && currentRoute != "splash" && currentRoute != "login") {
+                            navController.navigate("login") {
+                                popUpTo(0) { inclusive = true }
+                            }
+                        }
+                    }
+
                     NavHost(navController = navController, startDestination = "splash") {
                         composable("splash") {
                             LaunchedEffect(Unit) {
                                 keepSplash = false
                                 delay(1200.milliseconds) // Minimum splash duration
-                                if (viewModel.baseUrl.isNotEmpty()) {
+                                if (viewModel.isLoggedIn) {
                                     navController.navigate("bookList") {
                                         popUpTo("splash") { inclusive = true }
                                     }
@@ -198,15 +219,25 @@ fun LoginScreen(
     viewModel: BookViewModel,
     onLoginSuccess: () -> Unit
 ) {
-    var url by rememberSaveable { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf(viewModel.getLastServerUrl()) }
     var username by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
+    var passwordVisible by rememberSaveable { mutableStateOf(false) }
     val colorScheme = MaterialTheme.colorScheme
+    val isCleartextHttp = SecurityUtils.isCleartextHttpUrl(url)
+
+    val attemptLogin = {
+        if (!viewModel.isLoading) {
+            viewModel.connect(url, username, password, onLoginSuccess)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colorScheme.background)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -234,7 +265,10 @@ fun LoginScreen(
                 )
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = {
+                        url = it
+                        viewModel.clearError()
+                    },
                     label = { Text(stringResource(R.string.server_url_label)) },
                     modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(
@@ -244,6 +278,14 @@ fun LoginScreen(
                     ),
                     singleLine = true
                 )
+                if (isCleartextHttp) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.cleartext_http_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.error
+                    )
+                }
             }
         }
         
@@ -265,7 +307,10 @@ fun LoginScreen(
             )
             OutlinedTextField(
                 value = username,
-                onValueChange = { username = it },
+                onValueChange = {
+                    username = it
+                    viewModel.clearError()
+                },
                 label = { Text(stringResource(R.string.username_label)) },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -282,30 +327,62 @@ fun LoginScreen(
 
             OutlinedTextField(
                 value = password,
-                onValueChange = { password = it },
+                onValueChange = {
+                    password = it
+                    viewModel.clearError()
+                },
                 label = { Text(stringResource(R.string.password_label)) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .semantics { contentType = ContentType.Password },
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                        Icon(
+                            imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = stringResource(
+                                if (passwordVisible) R.string.hide_password else R.string.show_password
+                            )
+                        )
+                    }
+                },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Password, 
                     imeAction = ImeAction.Done,
                     autoCorrectEnabled = false
                 ),
+                keyboardActions = KeyboardActions(
+                    onDone = { attemptLogin() }
+                ),
                 singleLine = true
             )
         }
 
-        Spacer(modifier = Modifier.height(32.dp))
+        val currentError = viewModel.errorMessage
+        if (!currentError.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(16.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp),
+                color = colorScheme.errorContainer
+            ) {
+                Text(
+                    text = currentError,
+                    color = colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         if (viewModel.isLoading) {
             CircularProgressIndicator(color = colorScheme.primary)
         } else {
             Button(
-                onClick = { 
-                    viewModel.connect(url, username, password, onLoginSuccess)
-                },
+                onClick = attemptLogin,
+                enabled = url.isNotBlank() && username.isNotBlank() && password.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colorScheme.primary)

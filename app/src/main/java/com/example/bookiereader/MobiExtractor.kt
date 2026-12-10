@@ -7,6 +7,8 @@ import java.io.RandomAccessFile
 import java.nio.charset.Charset
 
 object MobiExtractor {
+    private const val MAX_RECORD_BYTES = 50 * 1024 * 1024 // 50 MB safety cap per record
+
     fun extractText(context: Context, file: File): MobiData {
         RandomAccessFile(file, "r").use { raf ->
             raf.seek(76)
@@ -56,16 +58,19 @@ object MobiExtractor {
 
             val allBytes = java.io.ByteArrayOutputStream()
             
+            val fileLength = file.length()
             // Extract text records (Record 1 to textRecordCount)
             for (idx in 1..textRecordCount) {
                 if (idx >= numRecords) break
                 val offset = recordOffsets[idx]
-                val nextOffset = if (idx + 1 < numRecords) recordOffsets[idx + 1] else file.length()
-                val size = (nextOffset - offset).toInt()
+                val nextOffset = if (idx + 1 < numRecords) recordOffsets[idx + 1] else fileLength
+                val rawSize = nextOffset - offset
+                if (offset < 0 || nextOffset > fileLength || rawSize <= 0 || rawSize > MAX_RECORD_BYTES) continue
+                val size = rawSize.toInt()
                 
                 raf.seek(offset)
                 val data = ByteArray(size)
-                raf.read(data)
+                raf.readFully(data)
                 
                 val decompressed = when (compression) {
                     1 -> data // No compression
@@ -87,16 +92,17 @@ object MobiExtractor {
             
             // Extract images
             val images = mutableMapOf<Int, ByteArray>()
-            if (firstImageIndex != -1) {
+            if (firstImageIndex in 0 until numRecords) {
                 for (idx in firstImageIndex until numRecords) {
                     val offset = recordOffsets[idx]
-                    val nextOffset = if (idx + 1 < numRecords) recordOffsets[idx + 1] else file.length()
-                    val size = (nextOffset - offset).toInt()
-                    if (size <= 0) continue
+                    val nextOffset = if (idx + 1 < numRecords) recordOffsets[idx + 1] else fileLength
+                    val rawSize = nextOffset - offset
+                    if (offset < 0 || nextOffset > fileLength || rawSize <= 0 || rawSize > MAX_RECORD_BYTES) continue
+                    val size = rawSize.toInt()
                     
                     raf.seek(offset)
                     val imgData = ByteArray(size)
-                    raf.read(imgData)
+                    raf.readFully(imgData)
                     
                     // Check if it's actually an image (could be other resources)
                     // Simple check for JPEG, PNG, GIF
@@ -134,9 +140,9 @@ object MobiExtractor {
                         val recordLen = raf.readInt()
                         if (recordLen < 8) break
                         val dataLen = recordLen - 8
-                        if (dataLen > 0 && raf.filePointer + dataLen <= exthOffset + exthLength) {
+                        if (dataLen in 1..MAX_RECORD_BYTES && raf.filePointer + dataLen <= exthOffset + exthLength && raf.filePointer + dataLen <= fileLength) {
                             val data = ByteArray(dataLen)
-                            raf.read(data)
+                            raf.readFully(data)
                             when (recordType) {
                                 501 -> series = String(data, charset)
                                 504 -> seriesIndex = String(data, charset).toFloatOrNull()

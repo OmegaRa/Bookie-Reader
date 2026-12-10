@@ -6,7 +6,6 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
-import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -18,12 +17,18 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.core.content.edit
+import com.example.bookiereader.audio.AudioPlaybackCallbacks
+import com.example.bookiereader.audio.AudioPlaybackController
+import com.example.bookiereader.audio.AudioPlaybackState
 import com.example.bookiereader.data.Book
 import com.example.bookiereader.data.LoginRequest
 import com.example.bookiereader.data.local.AppDatabase
 import com.example.bookiereader.data.local.LocalBookEntity
 import com.example.bookiereader.network.ApiService
 import com.example.bookiereader.network.GithubService
+import com.example.bookiereader.network.SessionCookieJar
+import com.example.bookiereader.security.SecureStorage
+import com.example.bookiereader.security.SecurityUtils
 import com.google.gson.GsonBuilder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +40,7 @@ import kotlinx.coroutines.withContext
 import nl.siegmann.epublib.epub.EpubReader
 import org.readium.r2.shared.publication.Link
 import org.readium.r2.shared.publication.Locator
+import org.readium.r2.shared.publication.Manifest
 import org.readium.r2.shared.publication.Publication
 import org.readium.r2.streamer.PublicationOpener
 import org.readium.r2.streamer.parser.epub.EpubParser
@@ -51,6 +57,12 @@ import org.readium.r2.shared.util.Try
 import org.readium.r2.shared.util.Try.Success
 import org.readium.r2.shared.util.Try.Failure
 import org.readium.r2.shared.ExperimentalReadiumApi
+import org.readium.r2.shared.publication.services.isRestricted
+import org.readium.r2.shared.publication.services.locate
+import org.readium.r2.shared.publication.services.locateProgression
+import org.readium.r2.shared.publication.services.positionsByReadingOrder
+import org.readium.r2.shared.publication.services.protectionName
+import com.github.barteksc.pdfviewer.PDFView
 import com.google.gson.reflect.TypeToken
 import org.json.JSONObject
 import okhttp3.Cookie
@@ -64,6 +76,7 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 
 data class ReaderPage(val content: String, val basePath: String?)
 
@@ -81,12 +94,218 @@ data class AudioChapter(
     val end: Double? = null // in seconds
 )
 
+enum class ReadingStatus { UNREAD, IN_PROGRESS, COMPLETED }
+
+data class SeriesGroup(
+    val name: String,
+    val books: List<Book>
+)
+
+data class ChapterMarker(
+    val title: String,
+    val progression: Double,
+    val href: String
+)
+
 @OptIn(ExperimentalReadiumApi::class)
 class BookViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application
     private val prefs = application.getSharedPreferences("bookie_prefs", Context.MODE_PRIVATE)
+    private val secureStorage = SecureStorage(application)
     private val db = AppDatabase.getDatabase(application)
     private val localBookDao = db.localBookDao()
+
+    companion object {
+        fun normalizedFileType(book: Book): String {
+            val raw = if (book.isAudiobook) {
+                book.audioFormat?.takeIf { it.isNotBlank() } ?: book.format
+            } else {
+                book.format
+            }
+            return raw.trim().trimStart('.').uppercase()
+        }
+
+        fun matchesSearchQuery(book: Book, query: String): Boolean {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return true
+            val normalizedFormat = normalizedFileType(book)
+            val matchesFormat = normalizedFormat.equals(trimmed, ignoreCase = true) ||
+                (trimmed.length >= 2 && normalizedFormat.contains(trimmed, ignoreCase = true)) ||
+                book.format.equals(trimmed, ignoreCase = true) ||
+                (trimmed.length >= 2 && book.format.contains(trimmed, ignoreCase = true)) ||
+                (book.audioFormat?.let { af ->
+                    af.equals(trimmed, ignoreCase = true) ||
+                        (trimmed.length >= 2 && af.contains(trimmed, ignoreCase = true))
+                } ?: false)
+            val matchesKind = (book.isAudiobook && trimmed.length >= 4 && "audiobook".startsWith(trimmed, ignoreCase = true)) ||
+                (!book.isAudiobook && trimmed.length >= 4 && "ebook".startsWith(trimmed, ignoreCase = true))
+            return book.title.contains(trimmed, ignoreCase = true) ||
+                (book.author?.contains(trimmed, ignoreCase = true) ?: false) ||
+                (book.series?.contains(trimmed, ignoreCase = true) ?: false) ||
+                (book.tags?.any { it.contains(trimmed, ignoreCase = true) } ?: false) ||
+                matchesFormat ||
+                matchesKind
+        }
+
+        fun readingStatusOf(book: Book): ReadingStatus {
+            val p = book.progress ?: 0f
+            return when {
+                p >= 0.99f -> ReadingStatus.COMPLETED
+                p > 0f -> ReadingStatus.IN_PROGRESS
+                else -> ReadingStatus.UNREAD
+            }
+        }
+
+        fun formatSleepTimer(remainingSeconds: Int, endOfChapter: Boolean): String {
+            if (endOfChapter) return "Chapter"
+            if (remainingSeconds <= 0) return ""
+            val hours = remainingSeconds / 3600
+            val minutes = (remainingSeconds % 3600) / 60
+            val seconds = remainingSeconds % 60
+            return if (hours > 0) {
+                String.format("%d:%02d:%02d", hours, minutes, seconds)
+            } else {
+                String.format("%02d:%02d", minutes, seconds)
+            }
+        }
+
+        fun findNonLinearCoverHref(
+            readingOrderHrefs: List<String>,
+            htmlResourceHrefs: List<String>,
+            landmarkCoverHrefs: Set<String>
+        ): String? {
+            val readingSet = readingOrderHrefs.map { it.removePrefix("/") }.toSet()
+            val candidates = htmlResourceHrefs.filter { it.removePrefix("/") !in readingSet }
+            if (candidates.isEmpty()) return null
+
+            val normalizedLandmarks = landmarkCoverHrefs
+                .map { it.substringBefore('#').removePrefix("/") }
+                .toSet()
+
+            val firstHref = readingOrderHrefs.firstOrNull()
+                ?.substringBefore('#')?.removePrefix("/") ?: ""
+            val firstFileName = firstHref.substringAfterLast('/').lowercase()
+            if (firstHref in normalizedLandmarks ||
+                "cover" in firstFileName ||
+                firstFileName.startsWith("titlepage")
+            ) {
+                return null
+            }
+
+            return candidates.firstOrNull { href ->
+                href.substringBefore('#').removePrefix("/") in normalizedLandmarks
+            } ?: candidates.firstOrNull { href ->
+                val name = href.substringAfterLast('/').lowercase()
+                "cover" in name || name.startsWith("titlepage")
+            }
+        }
+
+        fun prependNonLinearCover(manifest: Manifest): Manifest {
+            val readingOrderHrefs = manifest.readingOrder.map { it.href.toString() }
+            val readingOrderSet = readingOrderHrefs.map { it.removePrefix("/") }.toSet()
+            val htmlResources = manifest.resources.filter {
+                it.mediaType?.isHtml == true &&
+                    it.href.toString().removePrefix("/") !in readingOrderSet
+            }
+            if (htmlResources.isEmpty()) return manifest
+
+            val landmarkCoverHrefs = manifest.subcollections["landmarks"]
+                .orEmpty()
+                .flatMap { it.links }
+                .filter { link ->
+                    link.rels.any { it.contains("cover", ignoreCase = true) } ||
+                        (link.title?.contains("cover", ignoreCase = true) == true)
+                }
+                .map { it.href.toString() }
+                .toSet()
+
+            val targetHref = findNonLinearCoverHref(
+                readingOrderHrefs = readingOrderHrefs,
+                htmlResourceHrefs = htmlResources.map { it.href.toString() },
+                landmarkCoverHrefs = landmarkCoverHrefs
+            ) ?: return manifest
+
+            val coverLink = htmlResources.firstOrNull { it.href.toString() == targetHref }
+                ?: return manifest
+
+            Log.d(
+                "BookViewModel",
+                "Promoted non-linear cover '${coverLink.href}' to front of readingOrder (size=${manifest.readingOrder.size + 1})"
+            )
+
+            return manifest.copy(
+                readingOrder = listOf(coverLink) + manifest.readingOrder,
+                resources = manifest.resources.filterNot { it.href == coverLink.href }
+            )
+        }
+
+        fun isStartOfBookLocator(
+            totalProgression: Double?,
+            progression: Double?,
+            position: Int?
+        ): Boolean {
+            val hasStartSignal = (totalProgression != null && totalProgression <= 0.0) ||
+                (position != null && position <= 1)
+            if (!hasStartSignal) return false
+            val atStartTotal = totalProgression == null || totalProgression <= 0.0
+            val atStartResource = progression == null || progression <= 0.0
+            val atFirstPosition = position == null || position <= 1
+            return atStartTotal && atStartResource && atFirstPosition
+        }
+
+        fun normalizeColumnCountMode(mode: String?): String = when (mode?.trim()?.lowercase()) {
+            "single", "one", "1" -> "Single"
+            "two", "two-page", "2" -> "Two"
+            else -> "Auto"
+        }
+
+        fun normalizeReaderBrightness(value: Float): Float =
+            if (value < 0f) -1f else value.coerceIn(0.05f, 1.0f)
+
+        fun groupBooksBySeries(books: List<Book>): Pair<List<SeriesGroup>, List<Book>> {
+            val seriesMap = linkedMapOf<String, Pair<String, MutableList<Book>>>()
+            val standalone = mutableListOf<Book>()
+            for (book in books) {
+                val rawSeries = book.series?.trim()
+                if (rawSeries.isNullOrBlank()) {
+                    standalone.add(book)
+                } else {
+                    val key = rawSeries.lowercase()
+                    val entry = seriesMap[key]
+                    if (entry == null) {
+                        seriesMap[key] = rawSeries to mutableListOf(book)
+                    } else {
+                        entry.second.add(book)
+                    }
+                }
+            }
+            val orderComparator = compareBy<Book> { it.seriesOrder ?: Double.MAX_VALUE }
+                .thenBy { it.title.lowercase() }
+            val groups = seriesMap.values
+                .map { (displayName, list) ->
+                    SeriesGroup(name = displayName, books = list.sortedWith(orderComparator))
+                }
+                .sortedBy { it.name.lowercase() }
+            return groups to standalone
+        }
+
+        fun findChapterForProgression(
+            markers: List<ChapterMarker>,
+            progression: Double
+        ): String? {
+            if (markers.isEmpty()) return null
+            val clamped = progression.coerceIn(0.0, 1.0)
+            var matched: ChapterMarker? = null
+            for (marker in markers) {
+                if (marker.progression <= clamped + 0.0005) {
+                    matched = marker
+                } else {
+                    break
+                }
+            }
+            return matched?.title ?: markers.first().title
+        }
+    }
 
     // Audiobook playback states
     var currentPlayingAudiobook by mutableStateOf<Book?>(null)
@@ -105,10 +324,155 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var currentAudioChapterIndex by mutableIntStateOf(-1)
         private set
+    var sleepTimerRemainingSeconds by mutableIntStateOf(0)
+        private set
+    var sleepTimerEndOfChapter by mutableStateOf(false)
+        private set
+    val isSleepTimerActive: Boolean
+        get() = sleepTimerRemainingSeconds > 0 || sleepTimerEndOfChapter
 
     private var mediaPlayer: android.media.MediaPlayer? = null
     private var progressTrackerJob: Job? = null
     private var audioDownloadJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var sleepTimerTargetChapterIndex: Int = -1
+    private var currentAudioArtwork: android.graphics.Bitmap? = null
+    private var audioFocusRequest: android.media.AudioFocusRequest? = null
+    private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+
+    private val audioFocusChangeListener = android.media.AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            android.media.AudioManager.AUDIOFOCUS_LOSS,
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pauseAudiobook()
+            android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                try { mediaPlayer?.setVolume(0.25f, 0.25f) } catch (_: Exception) {}
+            }
+            android.media.AudioManager.AUDIOFOCUS_GAIN -> {
+                try { mediaPlayer?.setVolume(1.0f, 1.0f) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val result = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val attrs = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                android.media.AudioManager.STREAM_MUSIC,
+                android.media.AudioManager.AUDIOFOCUS_GAIN
+            )
+        }
+        return result == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun syncMediaSessionNotification() {
+        val book = currentPlayingAudiobook ?: return
+        val subtitle = audioChapters.getOrNull(currentAudioChapterIndex)?.title
+            ?: book.author
+            ?: app.getString(R.string.unknown_author)
+        val album = book.series ?: book.author ?: app.getString(R.string.app_name)
+        AudioPlaybackController.startOrUpdate(
+            app,
+            AudioPlaybackState(
+                title = book.title,
+                subtitle = subtitle,
+                album = album,
+                isPlaying = isAudioPlaying,
+                isLoading = isAudioLoading,
+                positionMs = audioPosition.toLong(),
+                durationMs = audioDuration.toLong(),
+                playbackSpeed = audioPlaybackSpeed,
+                artwork = currentAudioArtwork
+            )
+        )
+    }
+
+    private fun loadArtworkForNotification(book: Book) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val imageLoader = (app as? BookieReaderApplication)?.imageLoader ?: return@launch
+                val localCover = if (isBookDownloaded(book.id)) getLocalBookCover(book.id) else null
+                val coverModel: Any = localCover ?: (baseUrl + "books/" + book.id + "/cover" +
+                    if (sessionCacheBuster.isNotEmpty()) "?v=$sessionCacheBuster" else "")
+                val req = coil.request.ImageRequest.Builder(app)
+                    .data(coverModel)
+                    .allowHardware(false)
+                    .size(512)
+                    .build()
+                val res = imageLoader.execute(req)
+                val bmp = (res.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                if (bmp != null) {
+                    withContext(Dispatchers.Main) {
+                        if (currentPlayingAudiobook?.id == book.id) {
+                            currentAudioArtwork = bmp
+                            syncMediaSessionNotification()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("BookViewModel", "Failed to load cover artwork for notification", e)
+            }
+        }
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        if (minutes <= 0) {
+            cancelSleepTimer()
+            return
+        }
+        sleepTimerEndOfChapter = false
+        sleepTimerTargetChapterIndex = -1
+        sleepTimerRemainingSeconds = minutes * 60
+        sleepTimerJob = viewModelScope.launch(Dispatchers.Main) {
+            while (sleepTimerRemainingSeconds > 0) {
+                delay(1000.milliseconds)
+                sleepTimerRemainingSeconds = (sleepTimerRemainingSeconds - 1).coerceAtLeast(0)
+            }
+            pauseAudiobook()
+            cancelSleepTimer()
+        }
+    }
+
+    fun setSleepTimerEndOfChapter() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        sleepTimerRemainingSeconds = 0
+        sleepTimerEndOfChapter = true
+        sleepTimerTargetChapterIndex = currentAudioChapterIndex
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        sleepTimerRemainingSeconds = 0
+        sleepTimerEndOfChapter = false
+        sleepTimerTargetChapterIndex = -1
+    }
 
     fun parseChapters(jsonStr: String?): List<AudioChapter> {
         if (jsonStr.isNullOrBlank()) return emptyList()
@@ -133,11 +497,21 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         val mp = android.media.MediaPlayer()
         mediaPlayer = mp
         try {
+            mp.setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
             mp.setDataSource(context, Uri.fromFile(audioFile))
             mp.setOnPreparedListener { preparedMp ->
                 isAudioLoading = false
                 audioDuration = preparedMp.duration
-                preparedMp.playbackParams = preparedMp.playbackParams.setSpeed(audioPlaybackSpeed)
+                try {
+                    preparedMp.playbackParams = preparedMp.playbackParams.setSpeed(audioPlaybackSpeed)
+                } catch (e: Exception) {
+                    Log.w("BookViewModel", "Failed to apply playback speed on prepare", e)
+                }
 
                 val savedProgressLoc = book.progressLocation
                 val savedPositionSeconds = parseProgressLocationToSeconds(savedProgressLoc)
@@ -148,15 +522,21 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     preparedMp.seekTo(seekPos)
                 }
 
+                requestAudioFocus()
                 preparedMp.start()
                 isAudioPlaying = true
+                audioPosition = preparedMp.currentPosition
                 startProgressTracker()
+                syncMediaSessionNotification()
             }
 
             mp.setOnCompletionListener {
                 isAudioPlaying = false
                 stopProgressTracker()
+                cancelSleepTimer()
+                abandonAudioFocus()
                 saveAudiobookProgress(1.0f, audioDuration.toFloat() / 1000f, "completed")
+                syncMediaSessionNotification()
             }
 
             mp.setOnErrorListener { _, what, extra ->
@@ -165,12 +545,20 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 isAudioPlaying = false
                 isAudioLoading = false
                 stopProgressTracker()
+                abandonAudioFocus()
+                syncMediaSessionNotification()
                 false
             }
 
             mp.prepareAsync()
         } catch (e: Exception) {
             Log.e("BookViewModel", "Error setting data source for media player", e)
+            try {
+                mp.release()
+            } catch (_: Exception) {}
+            if (mediaPlayer === mp) {
+                mediaPlayer = null
+            }
             errorMessage = "Failed to start audiobook"
             isAudioLoading = false
         }
@@ -194,6 +582,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         currentPlayingAudiobook = book
         audioChapters = parseChapters(book.chapters)
         currentAudioChapterIndex = -1
+        currentAudioArtwork = null
+        loadArtworkForNotification(book)
+        syncMediaSessionNotification()
 
         val localEntity = downloadedBookIds.contains(book.id)
         val localFile = if (book.id < 0) {
@@ -214,49 +605,53 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 errorMessage = app.getString(R.string.error_file_not_found)
                 return
             }
+            val client = okHttpClient
+            if (client == null) {
+                errorMessage = app.getString(R.string.book_not_downloaded_offline)
+                return
+            }
             val downloadUrl = "${baseUrl}books/${book.id}/download"
-            val requestBuilder = Request.Builder().url(downloadUrl)
-            getSavedSessionCookie()?.let { requestBuilder.addHeader("Cookie", it) }
+            val request = Request.Builder().url(downloadUrl).build()
 
             isAudioLoading = true
             audioDownloadJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     cleanOldAudioCache(book.id)
-                    val client = okHttpClient ?: OkHttpClient()
-                    val response = client.newCall(requestBuilder.build()).execute()
-                    val body = response.body
-                    if (response.isSuccessful) {
-                        val tempFile = File(app.cacheDir, "audio_cache_${book.id}.tmp")
-                        FileOutputStream(tempFile).use { output ->
-                            body.byteStream().use { input ->
-                                val buffer = ByteArray(64 * 1024)
-                                var bytesRead: Int
-                                while (input.read(buffer).also { bytesRead = it } != -1) {
-                                    output.write(buffer, 0, bytesRead)
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val body = response.body
+                            val tempFile = File(app.cacheDir, "audio_cache_${book.id}.tmp")
+                            FileOutputStream(tempFile).use { output ->
+                                body.byteStream().use { input ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    var bytesRead: Int
+                                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                                        output.write(buffer, 0, bytesRead)
+                                    }
                                 }
                             }
-                        }
-                        if (tempFile.exists() && tempFile.length() > 0) {
-                            if (cachedFile.exists()) {
-                                cachedFile.delete()
-                            }
-                            if (!tempFile.renameTo(cachedFile)) {
-                                tempFile.copyTo(cachedFile, overwrite = true)
-                                tempFile.delete()
-                            }
-                            withContext(Dispatchers.Main) {
-                                startMediaPlayerWithFile(context, cachedFile, book)
+                            if (tempFile.exists() && tempFile.length() > 0) {
+                                if (cachedFile.exists()) {
+                                    cachedFile.delete()
+                                }
+                                if (!tempFile.renameTo(cachedFile)) {
+                                    tempFile.copyTo(cachedFile, overwrite = true)
+                                    tempFile.delete()
+                                }
+                                withContext(Dispatchers.Main) {
+                                    startMediaPlayerWithFile(context, cachedFile, book)
+                                }
+                            } else {
+                                withContext(Dispatchers.Main) {
+                                    isAudioLoading = false
+                                    errorMessage = "Failed to load audio"
+                                }
                             }
                         } else {
                             withContext(Dispatchers.Main) {
                                 isAudioLoading = false
-                                errorMessage = "Failed to load audio"
+                                errorMessage = "Failed to load audio (${response.code})"
                             }
-                        }
-                    } else {
-                        withContext(Dispatchers.Main) {
-                            isAudioLoading = false
-                            errorMessage = "Failed to load audio (${response.code})"
                         }
                     }
                 } catch (e: Exception) {
@@ -283,16 +678,35 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 saveAudiobookProgress(progress, currentSec)
             }
         }
+        abandonAudioFocus()
+        syncMediaSessionNotification()
     }
 
     fun resumeAudiobook() {
         mediaPlayer?.let {
             if (!it.isPlaying) {
-                it.playbackParams = it.playbackParams.setSpeed(audioPlaybackSpeed)
+                requestAudioFocus()
+                try {
+                    it.playbackParams = it.playbackParams.setSpeed(audioPlaybackSpeed)
+                } catch (e: Exception) {
+                    Log.w("BookViewModel", "Failed to apply playback speed on resume", e)
+                }
                 it.start()
                 isAudioPlaying = true
                 startProgressTracker()
+                syncMediaSessionNotification()
             }
+        }
+    }
+
+    fun toggleAudiobookPlayback(context: Context, book: Book) {
+        if (isAudioLoading) return
+        if (isAudioPlaying) {
+            pauseAudiobook()
+        } else if (mediaPlayer != null && currentPlayingAudiobook?.id == book.id) {
+            resumeAudiobook()
+        } else {
+            playAudiobook(context, book)
         }
     }
 
@@ -304,6 +718,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
             val totalSec = it.duration.toFloat() / 1000f
             val progress = if (totalSec > 0) currentSec / totalSec else 0f
             saveAudiobookProgress(progress, currentSec)
+            syncMediaSessionNotification()
         }
     }
 
@@ -318,6 +733,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        syncMediaSessionNotification()
     }
 
     fun skipAudiobookForward(seconds: Int = 15) {
@@ -339,28 +755,42 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         audioDownloadJob = null
         isAudioLoading = false
         stopProgressTracker()
-        mediaPlayer?.let {
+        cancelSleepTimer()
+        abandonAudioFocus()
+        mediaPlayer?.let { mp ->
             try {
-                if (it.isPlaying) {
-                    it.stop()
+                if (mp.duration > 0) {
+                    val currentSec = mp.currentPosition.toFloat() / 1000f
+                    val totalSec = mp.duration.toFloat() / 1000f
+                    val progress = (currentSec / totalSec).coerceIn(0f, 1f)
+                    saveAudiobookProgress(progress, currentSec)
+                }
+                if (mp.isPlaying) {
+                    mp.stop()
                 }
             } catch (_: Exception) {}
-            it.release()
+            mp.release()
         }
         mediaPlayer = null
         isAudioPlaying = false
+        audioPosition = 0
+        audioDuration = 0
         currentPlayingAudiobook = null
         audioChapters = emptyList()
         currentAudioChapterIndex = -1
+        currentAudioArtwork = null
+        AudioPlaybackController.stop(app)
     }
 
     private fun startProgressTracker() {
         progressTrackerJob?.cancel()
         progressTrackerJob = viewModelScope.launch(Dispatchers.Main) {
+            var secondsSinceLastSync = 0
             while (isAudioPlaying) {
                 mediaPlayer?.let { mp ->
-                    audioPosition = mp.currentPosition
-                    val currentSec = mp.currentPosition.toDouble() / 1000.0
+                    val pos = try { mp.currentPosition } catch (_: Exception) { audioPosition }
+                    audioPosition = pos
+                    val currentSec = pos.toDouble() / 1000.0
                     
                     var activeIndex = -1
                     for (i in audioChapters.indices) {
@@ -372,14 +802,29 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                             break
                         }
                     }
+                    val chapterChanged = currentAudioChapterIndex != activeIndex
                     currentAudioChapterIndex = activeIndex
-                }
-                val book = currentPlayingAudiobook
-                if (book != null && mediaPlayer != null) {
-                    val currentSec = mediaPlayer!!.currentPosition.toFloat() / 1000f
-                    val totalSec = mediaPlayer!!.duration.toFloat() / 1000f
-                    val progress = if (totalSec > 0) currentSec / totalSec else 0f
-                    saveAudiobookProgress(progress, currentSec)
+
+                    if (sleepTimerEndOfChapter) {
+                        if (sleepTimerTargetChapterIndex == -1 && activeIndex >= 0) {
+                            sleepTimerTargetChapterIndex = activeIndex
+                        } else if (sleepTimerTargetChapterIndex >= 0 && activeIndex > sleepTimerTargetChapterIndex) {
+                            cancelSleepTimer()
+                            pauseAudiobook()
+                        }
+                    }
+
+                    if (chapterChanged) {
+                        syncMediaSessionNotification()
+                    }
+
+                    secondsSinceLastSync++
+                    if (secondsSinceLastSync >= 15 && currentPlayingAudiobook != null) {
+                        secondsSinceLastSync = 0
+                        val totalSec = try { mp.duration.toFloat() / 1000f } catch (_: Exception) { 0f }
+                        val progress = if (totalSec > 0f) (pos.toFloat() / 1000f) / totalSec else 0f
+                        saveAudiobookProgress(progress, pos.toFloat() / 1000f)
+                    }
                 }
                 delay(1000.milliseconds)
             }
@@ -405,8 +850,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         val bookId = book.id
         
         viewModelScope.launch(Dispatchers.IO) {
-            if (bookId < 0) {
-                localBookDao.updateProgress(bookId, progress)
+            localBookDao.updateAudioProgress(bookId, progress, seconds.toString())
+            prefs.edit {
+                putFloat("book_progress_$bookId", progress)
             }
             withContext(Dispatchers.Main) {
                 localBooks = localBooks.map { 
@@ -414,6 +860,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 books = books.map { 
                     if (it.id == bookId) it.copy(progress = progress, progressLocation = seconds.toString()) else it 
+                }
+                if (currentPlayingAudiobook?.id == bookId) {
+                    currentPlayingAudiobook = currentPlayingAudiobook?.copy(progress = progress, progressLocation = seconds.toString())
                 }
             }
             
@@ -434,38 +883,20 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Software-level encryption to allow for Android Backup while keeping data non-plain-text
-    private fun encrypt(value: String?): String? {
-        if (value == null) return null
-        return try {
-            val bytes = value.toByteArray(Charsets.UTF_8)
-            "enc:" + Base64.encodeToString(bytes, Base64.NO_WRAP)
-        } catch (_: Exception) {
-            value
-        }
-    }
-
-    private fun decrypt(value: String?): String? {
-        if (value == null) return null
-        if (!value.startsWith("enc:")) return value
-        return try {
-            val actualValue = value.substring(4)
-            val bytes = Base64.decode(actualValue, Base64.DEFAULT)
-            String(bytes, Charsets.UTF_8)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     fun saveCredentials(baseUrl: String, cookie: String) {
-        prefs.edit {
-            putString("base_url", encrypt(baseUrl))
-            putString("session_cookie", encrypt(cookie))
-        }
+        secureStorage.saveSession(baseUrl, cookie)
     }
 
-    fun getSavedBaseUrl(): String? = decrypt(prefs.getString("base_url", null))
-    fun getSavedSessionCookie(): String? = decrypt(prefs.getString("session_cookie", null))
+    fun getSavedBaseUrl(): String? = secureStorage.getBaseUrl()
+    fun getSavedSessionCookie(): String? = secureStorage.getSessionCookie()
+    fun getLastServerUrl(): String = secureStorage.getLastServerUrl() ?: ""
+
+    fun clearError() {
+        errorMessage = null
+    }
+
+    var isLoggedIn by mutableStateOf(secureStorage.hasActiveSession())
+        private set
 
     var books by mutableStateOf<List<Book>>(emptyList())
         private set
@@ -503,6 +934,8 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     
     var readerPages by mutableStateOf<List<ReaderPage>>(emptyList())
     var readerToc by mutableStateOf<List<TocItem>>(emptyList())
+    var readerChapterMarkers by mutableStateOf<List<ChapterMarker>>(emptyList())
+    var readerTotalPositions by mutableIntStateOf(0)
     var isReaderLoading by mutableStateOf(false)
     var readerError by mutableStateOf<String?>(null)
     var currentPageIndex by mutableIntStateOf(0)
@@ -565,11 +998,25 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     var themeMode by mutableStateOf(prefs.getString("theme_mode", "System") ?: "System")
     var readerTheme by mutableStateOf(prefs.getString("reader_theme", "System") ?: "System")
     var readerScrollMode by mutableStateOf(prefs.getString("reader_scroll_mode", "Horizontal") ?: "Horizontal")
+    var readerColumnCount by mutableStateOf(normalizeColumnCountMode(prefs.getString("reader_column_count", "Auto")))
+    var readerKeepScreenOn by mutableStateOf(prefs.getBoolean("reader_keep_screen_on", false))
+    var readerBrightness by mutableFloatStateOf(normalizeReaderBrightness(prefs.getFloat("reader_brightness", -1f)))
     var sortBy by mutableStateOf(prefs.getString("sort_by", "Author") ?: "Author")
     var isTypeAscending by mutableStateOf(prefs.getBoolean("is_type_ascending", true))
         private set
     var searchQuery by mutableStateOf("")
     var selectedTag by mutableStateOf<String?>(null)
+    var selectedFileType by mutableStateOf<String?>(null)
+    var selectedReadingStatus by mutableStateOf<ReadingStatus?>(null)
+    var groupBySeries by mutableStateOf(prefs.getBoolean("group_by_series", false))
+    var selectedSeries by mutableStateOf<String?>(null)
+
+    val allFileTypes: List<String>
+        get() = (books + localBooks)
+            .map { normalizedFileType(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
 
     // Update state
     var isUpdateAvailable by mutableStateOf(false)
@@ -630,6 +1077,95 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
+    private fun loadChapterMarkersAsync(publication: Publication, tocItems: List<TocItem>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val positionsByOrder = try {
+                    publication.positionsByReadingOrder()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val totalPositions = positionsByOrder.sumOf { it.size }
+                    .let { if (it > 0) it else publication.readingOrder.size }
+
+                val readingOrder = publication.readingOrder
+                val hrefToProg = linkedMapOf<String, Double>()
+                readingOrder.forEachIndexed { index, link ->
+                    val normalized = link.href.toString().substringBefore('#').removePrefix("/")
+                    val prog = positionsByOrder.getOrNull(index)
+                        ?.firstOrNull()
+                        ?.locations
+                        ?.totalProgression
+                        ?: if (readingOrder.size > 1) {
+                            index.toDouble() / readingOrder.size.toDouble()
+                        } else {
+                            0.0
+                        }
+                    hrefToProg.putIfAbsent(normalized, prog.coerceIn(0.0, 1.0))
+                }
+
+                val markers = mutableListOf<ChapterMarker>()
+                for (item in tocItems) {
+                    val title = item.title.trim()
+                    if (title.isBlank()) continue
+                    val normalizedHref = item.href.substringBefore('#').removePrefix("/")
+                    val directProg = hrefToProg[normalizedHref]
+                        ?: hrefToProg.entries.firstOrNull { (k, _) ->
+                            k.endsWith("/$normalizedHref") || normalizedHref.endsWith("/$k")
+                        }?.value
+                    val prog = directProg
+                        ?: item.locatorJson?.let {
+                            try {
+                                Locator.fromJSON(JSONObject(it))?.locations?.totalProgression
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    if (prog != null) {
+                        markers.add(
+                            ChapterMarker(
+                                title = title,
+                                progression = prog.coerceIn(0.0, 1.0),
+                                href = normalizedHref
+                            )
+                        )
+                    }
+                }
+
+                if (markers.isEmpty()) {
+                    readingOrder.forEachIndexed { idx, link ->
+                        val normalized = link.href.toString().substringBefore('#').removePrefix("/")
+                        val title = link.title?.trim()?.takeIf { it.isNotBlank() } ?: "Section ${idx + 1}"
+                        val prog = hrefToProg[normalized] ?: 0.0
+                        markers.add(ChapterMarker(title = title, progression = prog, href = normalized))
+                    }
+                }
+
+                val sortedMarkers = markers.sortedBy { it.progression }.toMutableList()
+                val firstLinkHref = readingOrder.firstOrNull()?.href?.toString()
+                    ?.substringBefore('#')?.removePrefix("/")
+                val firstFileName = firstLinkHref?.substringAfterLast('/')?.lowercase() ?: ""
+                if (firstLinkHref != null &&
+                    (sortedMarkers.isEmpty() || sortedMarkers.first().progression > 0.001) &&
+                    ("cover" in firstFileName || firstFileName.startsWith("titlepage"))
+                ) {
+                    sortedMarkers.add(0, ChapterMarker(title = "Cover", progression = 0.0, href = firstLinkHref))
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (currentPublication === publication) {
+                        readerChapterMarkers = sortedMarkers
+                        readerTotalPositions = totalPositions
+                    }
+                }
+            } catch (e: Exception) {
+                if (e !is CancellationException) {
+                    Log.w("BookViewModel", "Failed to build chapter markers", e)
+                }
+            }
+        }
+    }
+
     // Bookmarks state
     var bookmarks by mutableStateOf<List<Locator>>(emptyList())
         private set
@@ -650,15 +1186,16 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             localBookDao.updateProgress(bookId, progress)
             // Also update the in-memory list so the UI refreshes immediately
+            val locatorJson = locator?.toJSON()?.toString()
             withContext(Dispatchers.Main) {
-                localBooks = localBooks.map { 
-                    if (it.id == bookId) it.copy(progress = progress) else it 
+                localBooks = localBooks.map {
+                    if (it.id == bookId) it.copy(progress = progress, progressLocation = locatorJson ?: it.progressLocation) else it
                 }
-                books = books.map { 
-                    if (it.id == bookId) it.copy(progress = progress) else it 
+                books = books.map {
+                    if (it.id == bookId) it.copy(progress = progress, progressLocation = locatorJson ?: it.progressLocation) else it
                 }
                 if (currentBook?.id == bookId) {
-                    currentBook = currentBook?.copy(progress = progress)
+                    currentBook = currentBook?.copy(progress = progress, progressLocation = locatorJson ?: currentBook?.progressLocation)
                 }
             }
             
@@ -699,6 +1236,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     fun calculateFallbackProgress(publication: Publication?, locator: Locator): Double {
         if (publication == null) return 0.0
         val readingOrder = publication.readingOrder
+        if (readingOrder.isEmpty()) return 0.0
         val currentHref = locator.href.toString().removePrefix("/")
         val currentIndex = readingOrder.indexOfFirst { 
             val linkHref = it.href.toString().removePrefix("/")
@@ -714,15 +1252,150 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun getLegacyProgress(bookId: Int): Double {
-        return prefs.getFloat("book_progress_$bookId", 0f).toDouble()
+        val local = prefs.getFloat("book_progress_$bookId", 0f).toDouble()
+        if (local > 0.0) return local
+        val bookProgress = (books + localBooks).find { it.id == bookId }?.progress?.toDouble()
+            ?: currentBook?.takeIf { it.id == bookId }?.progress?.toDouble()
+        return bookProgress ?: 0.0
     }
 
-    fun getLastLocator(bookId: Int): Locator? {
-        val json = prefs.getString("last_locator_$bookId", null) ?: return null
-        return try {
-            Locator.fromJSON(JSONObject(json))
-        } catch (_: Exception) {
-            null
+    fun getLastLocator(bookId: Int, serverLocation: String? = null): Locator? {
+        val localJson = prefs.getString("last_locator_$bookId", null)
+        if (!localJson.isNullOrBlank()) {
+            try {
+                Locator.fromJSON(JSONObject(localJson))?.let { return it }
+            } catch (_: Exception) {}
+        }
+        val remoteJson = serverLocation?.trim()?.takeIf { it.startsWith("{") }
+        if (remoteJson != null) {
+            try {
+                Locator.fromJSON(JSONObject(remoteJson))?.let { return it }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    suspend fun resolveInitialLocator(pub: Publication, book: Book?): Locator? {
+        val bookId = book?.id ?: -1
+        val savedLocator = getLastLocator(bookId, book?.progressLocation)
+        if (savedLocator != null &&
+            !isStartOfBookLocator(
+                savedLocator.locations.totalProgression,
+                savedLocator.locations.progression,
+                savedLocator.locations.position
+            )
+        ) {
+            val located = withContext(Dispatchers.IO) {
+                try {
+                    pub.locate(savedLocator) ?: savedLocator.takeIf { pub.get(it.href) != null }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (located != null) {
+                Log.d("BookViewModel", "Resolved initial locator from savedLocator for book $bookId: ${located.href}")
+                return located
+            }
+        }
+
+        val savedProgress = book?.progress?.toDouble()?.takeIf { it > 0.0 }
+            ?: getLegacyProgress(bookId).takeIf { it > 0.0 }
+        if (savedProgress != null && savedProgress > 0.0) {
+            val clamped = savedProgress.coerceIn(0.0, 0.999)
+            val byProgression = withContext(Dispatchers.IO) {
+                try {
+                    pub.locateProgression(clamped)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (byProgression != null) {
+                Log.d("BookViewModel", "Resolved initial locator from savedProgress ($clamped) for book $bookId: ${byProgression.href}")
+                return byProgression
+            }
+
+            if (pub.readingOrder.isNotEmpty()) {
+                val approxIndex = (clamped * pub.readingOrder.size).toInt()
+                    .coerceIn(0, pub.readingOrder.lastIndex)
+                val fallbackLink = pub.readingOrder[approxIndex]
+                pub.locatorFromLink(fallbackLink)?.let {
+                    Log.d("BookViewModel", "Resolved initial locator from approx readingOrder[$approxIndex] for book $bookId: ${it.href}")
+                    return it
+                }
+            }
+        }
+
+        return pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }?.also {
+            Log.d("BookViewModel", "Resolved initial locator to readingOrder[0] for book $bookId: ${it.href}")
+        }
+    }
+
+    suspend fun locateForScrub(pub: Publication, targetProgression: Double): Locator? {
+        val clamped = targetProgression.coerceIn(0.0, 1.0)
+        if (clamped <= 0.001) {
+            return pub.readingOrder.firstOrNull()?.let { pub.locatorFromLink(it) }
+        }
+        val byProgression = withContext(Dispatchers.IO) {
+            try {
+                pub.locateProgression(clamped.coerceAtMost(0.9999))
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (byProgression != null) return byProgression
+
+        if (pub.readingOrder.isNotEmpty()) {
+            val approxIndex = (clamped * pub.readingOrder.size).toInt()
+                .coerceIn(0, pub.readingOrder.lastIndex)
+            return pub.locatorFromLink(pub.readingOrder[approxIndex])
+        }
+        return null
+    }
+
+    fun resetBookProgress(book: Book) {
+        val bookId = book.id
+        if (currentPlayingAudiobook?.id == bookId) {
+            stopAudiobookPlayback()
+        }
+        if (currentBook?.id == bookId) {
+            currentProgression = 0.0
+            currentPageIndex = 0
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.edit {
+                remove("book_progress_$bookId")
+                remove("last_locator_$bookId")
+            }
+            try {
+                localBookDao.updateAudioProgress(bookId, 0f, "")
+            } catch (e: Exception) {
+                Log.e("BookViewModel", "Failed to reset local DB progress", e)
+            }
+            withContext(Dispatchers.Main) {
+                localBooks = localBooks.map {
+                    if (it.id == bookId) it.copy(progress = 0f, progressLocation = null) else it
+                }
+                books = books.map {
+                    if (it.id == bookId) it.copy(progress = 0f, progressLocation = null) else it
+                }
+                if (currentBook?.id == bookId) {
+                    currentBook = currentBook?.copy(progress = 0f, progressLocation = null)
+                }
+            }
+            if (bookId > 0) {
+                try {
+                    apiService?.saveProgress(
+                        id = bookId,
+                        request = com.example.bookiereader.data.ProgressRequest(
+                            progress = 0f,
+                            progressLocation = null,
+                            readStatus = "unread"
+                        )
+                    )
+                } catch (e: Exception) {
+                    Log.e("BookViewModel", "Failed to sync reset progress to server", e)
+                }
+            }
         }
     }
 
@@ -756,36 +1429,71 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     private var lastPreparedParams: Any? = null
     private var hrefToPageMap = mapOf<String, Int>()
 
+    private fun allDeduplicatedBooks(): List<Book> {
+        // If remote books were fetched, server books and local books could both have books with id > 0
+        // De-duplicate by ID, prioritizing localBooks (which have local filePath and local metadata)
+        val allMap = LinkedHashMap<Int, Book>()
+        for (b in books) {
+            allMap[b.id] = b
+        }
+        for (b in localBooks) {
+            allMap[b.id] = b
+        }
+        return allMap.values.toList()
+    }
+
+    val continueReadingBooks: List<Book>
+        get() = allDeduplicatedBooks()
+            .filter { readingStatusOf(it) == ReadingStatus.IN_PROGRESS || currentPlayingAudiobook?.id == it.id }
+            .sortedWith(
+                compareByDescending<Book> { currentPlayingAudiobook?.id == it.id }
+                    .thenByDescending { it.progress ?: 0f }
+                    .thenBy { it.title.lowercase() }
+            )
+            .take(10)
+
+    val allSeriesNames: List<String>
+        get() = allDeduplicatedBooks()
+            .mapNotNull { it.series?.trim()?.takeIf { s -> s.isNotBlank() } }
+            .distinctBy { it.lowercase() }
+            .sortedBy { it.lowercase() }
+
+    val groupedFilteredBooks: Pair<List<SeriesGroup>, List<Book>>
+        get() = groupBooksBySeries(filteredBooks)
+
     val filteredBooks: List<Book>
         get() {
-            // If remote books were fetched, server books and local books could both have books with id > 0
-            // De-duplicate by ID, prioritizing localBooks (which have local filePath and local metadata)
-            val allMap = LinkedHashMap<Int, Book>()
-            for (b in books) {
-                allMap[b.id] = b
-            }
-            for (b in localBooks) {
-                allMap[b.id] = b
-            }
-            val all = allMap.values.toList()
+            val all = allDeduplicatedBooks()
 
             val filtered = all.filter { book ->
-                val matchesSearch = searchQuery.isEmpty() || 
-                    book.title.contains(searchQuery, ignoreCase = true) ||
-                    (book.author?.contains(searchQuery, ignoreCase = true) ?: false) ||
-                    (book.series?.contains(searchQuery, ignoreCase = true) ?: false) ||
-                    (book.tags?.any { it.contains(searchQuery, ignoreCase = true) } ?: false)
-                
+                val matchesSearch = matchesSearchQuery(book, searchQuery)
                 val matchesTag = selectedTag == null || (book.tags?.contains(selectedTag) ?: false)
                 val matchesDownloaded = !filterDownloadedOnly || isBookDownloaded(book.id)
-                
-                matchesSearch && matchesTag && matchesDownloaded
+                val matchesFileType = selectedFileType == null ||
+                    normalizedFileType(book).equals(selectedFileType, ignoreCase = true)
+                val matchesStatus = selectedReadingStatus == null ||
+                    readingStatusOf(book) == selectedReadingStatus
+                val matchesSeries = selectedSeries == null ||
+                    book.series?.trim().equals(selectedSeries, ignoreCase = true)
+
+                matchesSearch && matchesTag && matchesDownloaded && matchesFileType && matchesStatus && matchesSeries
             }
-            
+
+            if (selectedSeries != null) {
+                return filtered.sortedWith(
+                    compareBy<Book> { it.seriesOrder ?: Double.MAX_VALUE }
+                        .thenBy { it.title.lowercase() }
+                )
+            }
+
             return when (sortBy) {
                 "Title" -> filtered.sortedBy { it.title.lowercase() }
                 "Author" -> filtered.sortedBy { it.author?.lowercase() ?: "" }
-                "Series" -> filtered.sortedBy { "${it.series?.lowercase() ?: "zzz"}${it.seriesOrder ?: 0.0}" }
+                "Series" -> filtered.sortedWith(
+                    compareBy<Book> { it.series?.trim()?.lowercase() ?: "\uFFFF" }
+                        .thenBy { it.seriesOrder ?: Double.MAX_VALUE }
+                        .thenBy { it.title.lowercase() }
+                )
                 "Tag" -> filtered.sortedWith(compareBy<Book> { it.tags?.firstOrNull()?.lowercase() ?: "zzz" }.thenBy { it.title.lowercase() })
                 "Type" -> {
                     if (isTypeAscending) {
@@ -799,6 +1507,17 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     init {
+        AudioPlaybackController.callbacks = object : AudioPlaybackCallbacks {
+            override fun onPlay() = resumeAudiobook()
+            override fun onPause() = pauseAudiobook()
+            override fun onTogglePlayPause() {
+                currentPlayingAudiobook?.let { toggleAudiobookPlayback(app, it) }
+            }
+            override fun onStop() = stopAudiobookPlayback()
+            override fun onRewind() = skipAudiobookBackward()
+            override fun onFastForward() = skipAudiobookForward()
+            override fun onSeekTo(positionMs: Int) = seekAudiobookTo(positionMs)
+        }
         loadLocalBooks()
         checkForUpdates()
         val savedUrl = getSavedBaseUrl()
@@ -832,7 +1551,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     rawVersion
                 }
                 
-                if (isNewerVersion(BuildConfig.VERSION_NAME, latestVersion)) {
+                if (isNewerVersion(BuildConfig.VERSION_NAME, latestVersion) &&
+                    SecurityUtils.isTrustedUpdateUrl(latestRelease.html_url)
+                ) {
                     isUpdateAvailable = true
                     updateUrl = latestRelease.html_url
                 }
@@ -905,39 +1626,13 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun formatBaseUrl(url: String): String {
-        var formatted = url.trim()
-        if (formatted.isEmpty()) return ""
-        
-        if (!formatted.startsWith("http://") && !formatted.startsWith("https://")) {
-            formatted = "https://$formatted"
-        }
-        
-        if (!formatted.endsWith("/")) {
-            formatted += "/"
-        }
-        
-        if (!formatted.contains("/api/")) {
-            formatted += "api/"
-        }
-        
-        while (formatted.endsWith("//")) {
-            formatted = formatted.substring(0, formatted.length - 1)
-        }
-        if (!formatted.endsWith("/")) {
-            formatted += "/"
-        }
-
-        return formatted
-    }
+    private fun formatBaseUrl(url: String): String = SecurityUtils.formatServerBaseUrl(url)
 
     private fun createHttpClient(cookieJar: CookieJar): OkHttpClient {
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
-        }
-
-        return OkHttpClient.Builder()
-            .addInterceptor(logging)
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .cookieJar(cookieJar)
             .addInterceptor { chain ->
                 val request = chain.request()
@@ -953,7 +1648,40 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 
                 chain.proceed(newRequestBuilder.build())
             }
-            .build()
+
+        // Only enable sanitized header logging in debug builds; never log bodies (passwords / large files)
+        if (BuildConfig.DEBUG) {
+            val logging = HttpLoggingInterceptor().apply {
+                level = HttpLoggingInterceptor.Level.HEADERS
+                redactHeader("Cookie")
+                redactHeader("Set-Cookie")
+                redactHeader("Authorization")
+            }
+            builder.addInterceptor(logging)
+        }
+
+        return builder.build()
+    }
+
+    private fun handleSessionExpired() {
+        stopAudiobookPlayback()
+        secureStorage.clearSession()
+        isLoggedIn = false
+        baseUrl = ""
+        books = emptyList()
+        apiService = null
+        okHttpClient = null
+        (app as? BookieReaderApplication)?.resetToUnauthenticatedClient()
+        errorMessage = app.getString(R.string.session_expired)
+    }
+
+    private fun parseServerErrorMessage(errorBody: String?): String? {
+        if (errorBody.isNullOrBlank()) return null
+        return try {
+            JSONObject(errorBody).optString("error").takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun setupClientAndFetch(url: String, sessionCookie: String?) {
@@ -961,32 +1689,19 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         val httpUrl = formattedUrl.toHttpUrlOrNull()
         if (httpUrl == null) {
             Log.e("BookViewModel", "Invalid URL: $formattedUrl")
+            handleSessionExpired()
             return
         }
         baseUrl = formattedUrl
-        
-        val cookieJar = object : CookieJar {
-            private val cookieStore = mutableMapOf<String, List<Cookie>>()
-            init {
-                if (sessionCookie != null) {
-                    val cookie = Cookie.parse(httpUrl, sessionCookie)
-                    if (cookie != null) {
-                        cookieStore[httpUrl.host] = listOf(cookie)
-                    }
-                }
-            }
+        isLoggedIn = true
 
-            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                cookieStore[url.host] = cookies
-                cookies.find { it.name == "session" }?.let { session ->
-                    saveCredentials(baseUrl, session.toString())
-                }
+        val cookieJar = SessionCookieJar(
+            initialUrl = httpUrl,
+            initialSessionCookie = sessionCookie,
+            onSessionCookieUpdated = { updatedCookie ->
+                secureStorage.saveSession(formattedUrl, updatedCookie)
             }
-
-            override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                return cookieStore[url.host] ?: emptyList()
-            }
-        }
+        )
 
         val client = createHttpClient(cookieJar)
         
@@ -1029,11 +1744,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 books = allFetchedBooks
             } catch (e: Exception) {
                 if (e is retrofit2.HttpException && e.code() == 401) {
-                    prefs.edit { 
-                        remove("base_url")
-                        remove("session_cookie")
-                    }
-                    errorMessage = app.getString(R.string.session_expired)
+                    handleSessionExpired()
                 } else if (e is java.io.IOException) {
                     errorMessage = app.getString(R.string.failed_to_connect, e.localizedMessage ?: "Network error")
                 } else {
@@ -1047,22 +1758,26 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(url: String, username: String, password: String, onSuccess: () -> Unit) {
         val formattedUrl = formatBaseUrl(url)
-        baseUrl = formattedUrl
+        val httpUrl = formattedUrl.toHttpUrlOrNull()
+        if (httpUrl == null) {
+            errorMessage = app.getString(R.string.error_invalid_url)
+            return
+        }
+        val trimmedUser = username.trim()
+        if (trimmedUser.isEmpty() || password.isEmpty()) {
+            errorMessage = app.getString(R.string.error_empty_credentials)
+            return
+        }
         
         viewModelScope.launch {
             isLoading = true
             errorMessage = null
             try {
-                val cookieJar = object : CookieJar {
-                    private val cookieStore = mutableMapOf<String, List<Cookie>>()
-                    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                        cookieStore[url.host] = cookies
-                        cookies.find { it.name == "session" }?.let { session ->
-                            saveCredentials(baseUrl, session.toString())
-                        }
+                val cookieJar = SessionCookieJar(
+                    onSessionCookieUpdated = { updatedCookie ->
+                        secureStorage.saveSession(formattedUrl, updatedCookie)
                     }
-                    override fun loadForRequest(url: HttpUrl): List<Cookie> = cookieStore[url.host] ?: emptyList()
-                }
+                )
 
                 val client = createHttpClient(cookieJar)
                 val retrofit = Retrofit.Builder()
@@ -1072,11 +1787,20 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     .build()
 
                 val service = retrofit.create(ApiService::class.java)
-                val loginResponse = service.login(LoginRequest(username, password))
+                val loginResponse = service.login(LoginRequest(trimmedUser, password))
                 
                 if (loginResponse.isSuccessful) {
+                    val sessionCookie = cookieJar.getSessionCookieString()
+                        ?: loginResponse.headers().values("Set-Cookie").firstOrNull { it.startsWith("session=") }
+                    if (sessionCookie.isNullOrBlank()) {
+                        errorMessage = app.getString(R.string.session_expired)
+                        return@launch
+                    }
+
+                    secureStorage.saveSession(formattedUrl, sessionCookie)
+                    baseUrl = formattedUrl
+                    isLoggedIn = true
                     apiService = service
-                    saveCredentials(formattedUrl, "") // Initial save, cookie is saved via CookieJar
                     okHttpClient = client
                     sessionCacheBuster = System.currentTimeMillis().toString()
                     (app as? BookieReaderApplication)?.updateAuthenticatedClient(client)
@@ -1087,7 +1811,15 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     
                     do {
                         val response = service.getBooks(page = currentPage, perPage = 100)
-                        allFetchedBooks.addAll(response.books)
+                        val booksWithProgress = response.books.map { book ->
+                            val savedProgress = prefs.getFloat("book_progress_${book.id}", -1f)
+                            if (savedProgress >= 0f) {
+                                book.copy(progress = savedProgress)
+                            } else {
+                                book
+                            }
+                        }
+                        allFetchedBooks.addAll(booksWithProgress)
                         totalBooks = response.total
                         currentPage++
                     } while (allFetchedBooks.size < totalBooks && response.books.isNotEmpty())
@@ -1095,10 +1827,11 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     books = allFetchedBooks
                     onSuccess()
                 } else {
-                    errorMessage = app.getString(R.string.login_failed, loginResponse.code())
+                    val serverError = parseServerErrorMessage(loginResponse.errorBody()?.string())
+                    errorMessage = serverError ?: app.getString(R.string.login_failed, loginResponse.code())
                 }
-            } catch (_: Exception) {
-                errorMessage = app.getString(R.string.failed_to_connect)
+            } catch (e: Exception) {
+                errorMessage = app.getString(R.string.failed_to_connect, e.localizedMessage ?: "Network error")
             } finally {
                 isLoading = false
             }
@@ -1106,26 +1839,30 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout(onLoggedOut: () -> Unit) {
-        val serverUrl = getSavedBaseUrl() ?: ""
-        val session = getSavedSessionCookie() ?: ""
-        
-        prefs.edit { 
-            clear()
-            // Restore only the essential connection info
-            if (serverUrl.isNotEmpty()) putString("base_url", encrypt(serverUrl))
-            if (session.isNotEmpty()) putString("session_cookie", encrypt(session))
+        val currentService = apiService
+        stopAudiobookPlayback()
+
+        // Best-effort server-side session invalidation
+        if (currentService != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    currentService.logout()
+                } catch (e: Exception) {
+                    Log.w("BookViewModel", "Server logout request failed", e)
+                }
+            }
         }
-        
-        // Reset in-memory state
-        themeMode = "System"
-        readerTheme = "System"
-        readerFontSize = 18f
-        readerScrollMode = "Horizontal"
-        sortBy = "Author"
-        
+
+        stopAudiobookPlayback()
+        secureStorage.clearSession()
+
+        isLoggedIn = false
         books = emptyList()
+        apiService = null
         okHttpClient = null
         baseUrl = ""
+        errorMessage = null
+        (app as? BookieReaderApplication)?.resetToUnauthenticatedClient()
         onLoggedOut()
     }
 
@@ -1151,6 +1888,26 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         selectedTag = if (tag == "All" || tag == "None") null else tag
     }
 
+    fun updateSelectedFileType(fileType: String?) {
+        selectedFileType = if (fileType.isNullOrBlank() || fileType == "All") null else fileType.trim().uppercase()
+    }
+
+    fun updateSelectedReadingStatus(status: ReadingStatus?) {
+        selectedReadingStatus = status
+    }
+
+    fun updateGroupBySeries(enabled: Boolean) {
+        groupBySeries = enabled
+        prefs.edit { putBoolean("group_by_series", enabled) }
+        if (!enabled) {
+            selectedSeries = null
+        }
+    }
+
+    fun updateSelectedSeries(series: String?) {
+        selectedSeries = series?.trim()?.takeIf { it.isNotBlank() }
+    }
+
     fun updateReaderTheme(theme: String) {
         if (theme.isBlank()) return
         readerTheme = theme
@@ -1167,8 +1924,108 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit { putString("reader_scroll_mode", mode) }
     }
 
+    fun updateReaderColumnCount(mode: String) {
+        val normalized = normalizeColumnCountMode(mode)
+        readerColumnCount = normalized
+        prefs.edit { putString("reader_column_count", normalized) }
+    }
+
+    fun updateReaderKeepScreenOn(enabled: Boolean) {
+        readerKeepScreenOn = enabled
+        prefs.edit { putBoolean("reader_keep_screen_on", enabled) }
+    }
+
+    fun updateReaderBrightness(value: Float) {
+        val normalized = normalizeReaderBrightness(value)
+        readerBrightness = normalized
+        prefs.edit { putFloat("reader_brightness", normalized) }
+    }
+
     private fun colorToHex(color: Int): String {
         return String.format("#%06X", 0xFFFFFF and color)
+    }
+
+    private suspend fun loadLegacyEpub(
+        file: File,
+        bgHex: String,
+        textHex: String,
+        fallbackErrorMessage: String
+    ): Pair<Any, List<ReaderPage>> {
+        return try {
+            val reader = EpubReader()
+            val loadedEpub = file.inputStream().use { reader.readEpub(it) }
+            val toc = mutableListOf<TocItem>()
+            val allPages = mutableListOf<ReaderPage>()
+            val tempHrefToPageMap = mutableMapOf<String, Int>()
+
+            val tocResourceHrefs = loadedEpub.tableOfContents.tocReferences.map { it.resource.href }
+            loadedEpub.tableOfContents.tocReferences.forEach { item ->
+                toc.add(TocItem(item.title, item.resource.href, 0))
+            }
+
+            // One "Page" per Spine Item (Chapter)
+            loadedEpub.spine.spineReferences.forEachIndexed { spineIndex, ref ->
+                try {
+                    val href = ref.resource.href
+                    tempHrefToPageMap[href] = spineIndex
+
+                    val content = ref.resource.reader.readText()
+                    val basePath = ref.resource.href.substringBeforeLast("/", "")
+                    val bodyRegex = Regex(
+                        "<body[^>]*>(.*?)</body>",
+                        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                    )
+                    val match = bodyRegex.find(content)
+                    val body = match?.groupValues?.get(1) ?: content
+
+                    allPages.add(ReaderPage(wrapInTemplate(body, bgHex, textHex), basePath))
+                } catch (_: Exception) {
+                    Log.e("BookViewModel", "Error loading chapter $spineIndex")
+                }
+            }
+
+            val finalToc = toc.mapIndexed { index, item ->
+                val resHref = tocResourceHrefs[index].trimStart('/')
+                val spineIdx = loadedEpub.spine.spineReferences.indexOfFirst {
+                    val sHref = it.resource.href.trimStart('/')
+                    sHref == resHref || sHref == Uri.decode(resHref)
+                }
+                item.copy(pageIndex = spineIdx)
+            }
+
+            withContext(Dispatchers.Main) {
+                readerToc = finalToc
+                hrefToPageMap = tempHrefToPageMap
+                readerError = if (allPages.isEmpty()) fallbackErrorMessage else null
+            }
+            Pair(loadedEpub as Any, allPages)
+        } catch (e: Exception) {
+            Log.e("BookViewModel", "Legacy EPUB fallback failed", e)
+            withContext(Dispatchers.Main) {
+                readerError = fallbackErrorMessage
+            }
+            Pair(Unit, emptyList())
+        }
+    }
+
+    private suspend fun loadLegacyPdf(file: File): Pair<Any, List<ReaderPage>> {
+        return try {
+            val pageCount = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer -> renderer.pageCount }
+            }
+
+            val dummyPages = List(pageCount) { ReaderPage("", null) }
+            withContext(Dispatchers.Main) {
+                readerError = null
+            }
+            Pair(pageCount as Any, dummyPages)
+        } catch (e: Exception) {
+            Log.e("BookViewModel", "Legacy PDF fallback failed: $e")
+            withContext(Dispatchers.Main) {
+                readerError = "Failed to open PDF file"
+            }
+            Pair(0 as Any, emptyList())
+        }
     }
 
     fun prepareReader(file: File, bgColor: Int? = null, textColor: Int? = null) {
@@ -1202,6 +2059,8 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
             currentMobiData = null
             readerPages = emptyList()
             readerToc = emptyList()
+            readerChapterMarkers = emptyList()
+            readerTotalPositions = 0
             chapterPageCounts.clear()
         }
 
@@ -1222,13 +2081,22 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                         "epub" -> {
                             val assetRetriever = AssetRetriever(app.contentResolver, DefaultHttpClient())
                             val publicationOpener = PublicationOpener(
-                                publicationParser = EpubParser(),
+                                publicationParser = EpubParser()
                             )
                             val publicationResult = withContext(Dispatchers.IO) {
                                 currentPublication?.close()
                                 val asset: Asset? = assetRetriever.retrieve(file).getOrNull()
                                 if (asset != null) {
-                                    publicationOpener.open(asset, allowUserInteraction = false)
+                                    // Readium 3.1.2's PublicationOpener.open shadows the constructor
+                                    // callback and invokes open()'s onCreatePublication twice, so
+                                    // prependNonLinearCover must stay idempotent here.
+                                    publicationOpener.open(
+                                        asset = asset,
+                                        allowUserInteraction = false,
+                                        onCreatePublication = {
+                                            manifest = prependNonLinearCover(manifest)
+                                        }
+                                    )
                                 } else {
                                     Try.failure(Exception("Asset could not be retrieved."))
                                 }
@@ -1237,70 +2105,45 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                             when (publicationResult) {
                                 is Success -> {
                                     val publication = publicationResult.value
-                                    withContext(Dispatchers.Main) {
-                                        currentPublication = publication
-                                        epubNavigatorFactory = EpubNavigatorFactory(publication)
-                                        readerToc = flattenToc(publication, publication.tableOfContents)
-                                        loadBookmarks(currentBook?.id ?: -1)
+                                    if (publication.isRestricted) {
+                                        val protectionLabel = publication.protectionName ?: "DRM"
+                                        Log.w("BookViewModel", "Readium EPUB is restricted ($protectionLabel), falling back to legacy EPUB reader")
+                                        publication.close()
+                                        withContext(Dispatchers.Main) {
+                                            readerError = null
+                                            currentPublication = null
+                                            epubNavigatorFactory = null
+                                            pdfNavigatorFactory = null
+                                        }
+                                        loadLegacyEpub(
+                                            file,
+                                            bgHex,
+                                            textHex,
+                                            "This book is DRM-protected ($protectionLabel) and cannot be opened."
+                                        )
+                                    } else {
+                                        withContext(Dispatchers.Main) {
+                                            currentPublication = publication
+                                            epubNavigatorFactory = EpubNavigatorFactory(publication)
+                                            val flattened = flattenToc(publication, publication.tableOfContents)
+                                            readerToc = flattened
+                                            loadChapterMarkersAsync(publication, flattened)
+                                            loadBookmarks(currentBook?.id ?: -1)
+                                        }
+                                        Pair(publication as Any, emptyList())
                                     }
-                                    Pair(publication as Any, emptyList())
                                 }
 
                                 is Failure -> {
                                     val error = publicationResult.value
                                     Log.e("BookViewModel", "Readium EPUB opening failed: $error")
                                     withContext(Dispatchers.Main) {
-                                        readerError = error.toString()
+                                        readerError = null
                                         currentPublication = null
                                         epubNavigatorFactory = null
                                         pdfNavigatorFactory = null
                                     }
-                                    val reader = EpubReader()
-                                    val loadedEpub = reader.readEpub(file.inputStream())
-                                    val toc = mutableListOf<TocItem>()
-                                    val allPages = mutableListOf<ReaderPage>()
-                                    val tempHrefToPageMap = mutableMapOf<String, Int>()
-
-                                    val tocResourceHrefs = loadedEpub.tableOfContents.tocReferences.map { it.resource.href }
-                                    loadedEpub.tableOfContents.tocReferences.forEach { item ->
-                                        toc.add(TocItem(item.title, item.resource.href, 0))
-                                    }
-
-                                    // One "Page" per Spine Item (Chapter)
-                                    loadedEpub.spine.spineReferences.forEachIndexed { spineIndex, ref ->
-                                        try {
-                                            val href = ref.resource.href
-                                            tempHrefToPageMap[href] = spineIndex
-
-                                            val content = ref.resource.reader.readText()
-                                            val basePath = ref.resource.href.substringBeforeLast("/", "")
-                                            val bodyRegex = Regex(
-                                                "<body[^>]*>(.*?)</body>",
-                                                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-                                            )
-                                            val match = bodyRegex.find(content)
-                                            val body = match?.groupValues?.get(1) ?: content
-
-                                            allPages.add(ReaderPage(wrapInTemplate(body, bgHex, textHex), basePath))
-                                        } catch (_: Exception) {
-                                            Log.e("BookViewModel", "Error loading chapter $spineIndex")
-                                        }
-                                    }
-
-                                    val finalToc = toc.mapIndexed { index, item ->
-                                        val resHref = tocResourceHrefs[index].trimStart('/')
-                                        val spineIdx = loadedEpub.spine.spineReferences.indexOfFirst {
-                                            val sHref = it.resource.href.trimStart('/')
-                                            sHref == resHref || sHref == Uri.decode(resHref)
-                                        }
-                                        item.copy(pageIndex = spineIdx)
-                                    }
-
-                                    withContext(Dispatchers.Main) {
-                                        readerToc = finalToc
-                                        hrefToPageMap = tempHrefToPageMap
-                                    }
-                                    Pair(loadedEpub as Any, allPages)
+                                    loadLegacyEpub(file, bgHex, textHex, "Failed to open EPUB file")
                                 }
                             }
                         }
@@ -1350,24 +2193,47 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                             when (publicationResult) {
                                 is Success -> {
                                     val publication = publicationResult.value
-                                    val pdfPages = try {
-                                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                                        val renderer = PdfRenderer(pfd)
-                                        val count = renderer.pageCount
-                                        renderer.close()
-                                        pfd.close()
-                                        List(count) { ReaderPage("", null) }
-                                    } catch (_: Exception) {
-                                        emptyList()
+                                    if (publication.isRestricted) {
+                                        Log.w("BookViewModel", "Readium PDF is restricted (${publication.protectionName ?: "DRM"}), falling back to legacy PDF renderer")
+                                        publication.close()
+                                        withContext(Dispatchers.Main) {
+                                            readerError = null
+                                            currentPublication = null
+                                            epubNavigatorFactory = null
+                                            pdfNavigatorFactory = null
+                                        }
+                                        loadLegacyPdf(file)
+                                    } else {
+                                        val pdfPages = try {
+                                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                                                PdfRenderer(pfd).use { renderer ->
+                                                    List(renderer.pageCount) { ReaderPage("", null) }
+                                                }
+                                            }
+                                        } catch (_: Exception) {
+                                            emptyList()
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            currentPublication = publication
+                                            val engineProvider = PdfiumEngineProvider(
+                                                listener = object : PdfiumEngineProvider.Listener {
+                                                    override fun onConfigurePdfView(configurator: PDFView.Configurator) {
+                                                        val isHorizontal = readerScrollMode == "Horizontal"
+                                                        configurator
+                                                            .pageSnap(isHorizontal)
+                                                            .pageFling(isHorizontal)
+                                                            .autoSpacing(isHorizontal)
+                                                    }
+                                                }
+                                            )
+                                            pdfNavigatorFactory = PdfNavigatorFactory(publication, engineProvider)
+                                            val flattened = flattenToc(publication, publication.tableOfContents)
+                                            readerToc = flattened
+                                            loadChapterMarkersAsync(publication, flattened)
+                                            loadBookmarks(currentBook?.id ?: -1)
+                                        }
+                                        Pair(publication as Any, pdfPages)
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        currentPublication = publication
-                                        val engineProvider = PdfiumEngineProvider()
-                                        pdfNavigatorFactory = PdfNavigatorFactory(publication, engineProvider)
-                                        readerToc = flattenToc(publication, publication.tableOfContents)
-                                        loadBookmarks(currentBook?.id ?: -1)
-                                    }
-                                    Pair(pdfPages.size as Any, pdfPages)
                                 }
 
                                 is Failure -> {
@@ -1379,23 +2245,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                                         epubNavigatorFactory = null
                                         pdfNavigatorFactory = null
                                     }
-                                    // Fallback to legacy PDF handling if Readium fails
-                                    try {
-                                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                                        val renderer = PdfRenderer(pfd)
-                                        val pageCount = renderer.pageCount
-                                        renderer.close()
-                                        pfd.close()
-
-                                        val dummyPages = List(pageCount) { ReaderPage("", null) }
-                                        Pair(pageCount as Any, dummyPages)
-                                    } catch (e: Exception) {
-                                        Log.e("BookViewModel", "Legacy PDF fallback failed: $e")
-                                        withContext(Dispatchers.Main) {
-                                            readerError = "Failed to open PDF file"
-                                        }
-                                        Pair(0 as Any, emptyList())
-                                    }
+                                    loadLegacyPdf(file)
                                 }
                             }
                         }
@@ -1435,6 +2285,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun wrapInTemplate(content: String, bgHex: String, textHex: String): String {
         val isVertical = readerScrollMode == "Vertical"
+        val safeContent = SecurityUtils.sanitizeHtmlForReader(content)
         return """
             <!DOCTYPE html>
             <html>
@@ -1510,7 +2361,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
             </head>
             <body>
                 <div id="content-container">
-                    $content
+                    $safeContent
                 </div>
                 <script>
                     function getPageCount() {
@@ -1573,8 +2424,22 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadAndOpenBook(context: Context, book: Book, onReady: () -> Unit) {
         preparationJob?.cancel()
+        val previousPublication = currentPublication
+        currentPublication = null
+        epubNavigatorFactory = null
+        pdfNavigatorFactory = null
+        pdfNavigator = null
+        readerError = null
+        isReaderLoading = true
+        if (previousPublication != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try { previousPublication.close() } catch (_: Exception) {}
+            }
+        }
         readerPages = emptyList()
         readerToc = emptyList()
+        readerChapterMarkers = emptyList()
+        readerTotalPositions = 0
         currentEpubBook = null
         currentMobiData = null
         lastPreparedParams = null
@@ -1623,18 +2488,21 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                         if (!response.isSuccessful) throw Exception(app.getString(R.string.download_failed))
                         val body = response.body
                         
-                        val file = File(context.cacheDir, "book_${book.id}.${book.format}")
+                        val safeExt = SecurityUtils.sanitizeFileExtension(book.format, "epub")
+                        val file = File(context.cacheDir, "book_${book.id}.$safeExt")
                         body.byteStream().use { input ->
                             FileOutputStream(file).use { output -> input.copyTo(output) }
                         }
                         
-                        currentBookFile = file
-                        currentBook = book
-                        withContext(Dispatchers.Main) { onReady() }
+                        withContext(Dispatchers.Main) {
+                            currentBookFile = file
+                            currentBook = book
+                            onReady()
+                        }
                     }
                 }
-            } catch (_: Exception) {
-                errorMessage = app.getString(R.string.download_error)
+            } catch (e: Exception) {
+                errorMessage = app.getString(R.string.download_error, e.localizedMessage ?: "Unknown error")
             } finally {
                 isLoading = false
             }
@@ -1651,11 +2519,15 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 val downloadsDir = File(app.filesDir, "downloads").apply { if (!exists()) mkdirs() }
                 val coversDir = File(app.filesDir, "covers").apply { if (!exists()) mkdirs() }
 
-                val extension = if (book.isAudiobook) {
+                val rawExtension = if (book.isAudiobook) {
                     book.audioFormat ?: book.format.ifEmpty { "mp3" }
                 } else {
                     book.format.ifEmpty { "epub" }
                 }
+                val extension = SecurityUtils.sanitizeFileExtension(
+                    rawExtension,
+                    if (book.isAudiobook) "mp3" else "epub"
+                )
                 val destFile = File(downloadsDir, "book_${book.id}.$extension")
 
                 // Download book file
@@ -1753,17 +2625,28 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
     fun importLocalBook(context: Context, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val inputStream = context.contentResolver.openInputStream(uri) ?: return@launch
-                val fileName = getFileName(context, uri) ?: "imported_book_${System.currentTimeMillis()}"
-                val extension = fileName.substringAfterLast(".", "epub")
+                val rawFileName = getFileName(context, uri)
+                val fileName = SecurityUtils.sanitizeFileName(
+                    rawFileName,
+                    "imported_book_${System.currentTimeMillis()}.epub"
+                )
+                val extension = SecurityUtils.sanitizeFileExtension(
+                    fileName.substringAfterLast(".", ""),
+                    "epub"
+                )
                 
                 val localDir = File(context.filesDir, "local_books")
                 if (!localDir.exists()) localDir.mkdirs()
                 
                 val destFile = File(localDir, fileName)
-                destFile.outputStream().use { output ->
-                    inputStream.copyTo(output)
+                if (!SecurityUtils.isFileInsideDirectory(localDir, destFile)) {
+                    throw SecurityException("Invalid file path")
                 }
+                context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                    destFile.outputStream().use { output ->
+                        inputStream.copyTo(output)
+                    }
+                } ?: return@launch
                 
                 val bookId = -(System.currentTimeMillis() % Int.MAX_VALUE).toInt()
                 val title = fileName.substringBeforeLast(".")
@@ -1784,7 +2667,7 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                     "epub" -> {
                         try {
                             val reader = EpubReader()
-                            val epubBook = reader.readEpub(destFile.inputStream())
+                            val epubBook = destFile.inputStream().use { reader.readEpub(it) }
                             author = epubBook.metadata.authors.firstOrNull()?.let { "${it.firstname} ${it.lastname}".trim() } ?: context.getString(R.string.unknown_author)
                         } catch (_: Exception) {
                             Log.e("BookViewModel", "Error extracting EPUB metadata")
@@ -1838,9 +2721,9 @@ class BookViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.Main) {
                     localBooks = localBooks + newBook
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    errorMessage = app.getString(R.string.error_failed_to_import)
+                    errorMessage = app.getString(R.string.error_failed_to_import, e.localizedMessage ?: "Unknown error")
                 }
             }
         }
